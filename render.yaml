@@ -1,0 +1,27 @@
+services:
+  - type: web
+    name: ai-office-relay
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.3
+      - key: GOOGLE_CLIENT_ID
+        sync: false
+      - key: ALLOWED_EMAILS
+        sync: false
+      - key: ALLOWED_ORIGINS
+        sync: false
+      - key: RELAY_SHARED_KEY
+        sync: false
+      - key: SESSION_SECRET
+        generateValue: true
+      - key: RATE_LIMIT_PER_MIN
+        value: "60"
+      - key: SNAPSHOT_GIST_ID
+        sync: false
+      - key: GITHUB_TOKEN
+        sync: false
