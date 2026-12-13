@@ -11,6 +11,7 @@ import hmac
 import json
 import logging
 import os
+import re
 import threading
 import time
 import uuid
@@ -19,7 +20,7 @@ from typing import Any, Literal, Optional
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 SOURCES = ("web", "agent-room", "pickle", "grokbot", "claude")
@@ -42,6 +43,17 @@ KEY_SCOPES = {
 LEGACY_KEY_SOURCES = ("web", "agent-room", "pickle")
 REWAKE_MIN_SECONDS = 600  # 사람이 누르는 '다시 깨우기'는 항목당 10분에 한 번
 SHRINK_GUARD_MIN = 10  # 백업 항목이 이 수 이상일 때, 절반 아래로 줄어든 저장은 Gist 에 올리지 않는다
+# [2026-12-13] 파일 첨부: 파일당 5MB, 메시지당 5개. 본문은 디스크(DATA_DIR/attachments)에만 두고,
+# 상태·Gist 백업에는 메타데이터와 짧은 텍스트 미리보기만 넣는다.
+MAX_ATTACHMENT_BYTES = 5 * 1024 * 1024
+MAX_ATTACHMENTS_PER_MESSAGE = 5
+TEXT_PREVIEW_CHARS = 1000
+INLINE_IMAGE_TYPES = ("image/png", "image/jpeg", "image/gif", "image/webp")
+TEXT_EXTENSIONS = (
+    ".txt", ".md", ".csv", ".tsv", ".json", ".log", ".py", ".js", ".ts", ".html", ".css", ".xml",
+    ".yaml", ".yml", ".ini", ".toml", ".sh", ".sql",
+)
+ATTACHMENT_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 # 로그인 유지 30일 (2026-12-13). 환경변수 SESSION_TTL_SECONDS 가 있으면 그 값을 쓴다.
 SESSION_TTL_DEFAULT_SECONDS = 30 * 24 * 60 * 60
 
@@ -91,6 +103,142 @@ def retention_days() -> int:
 
 def trust_proxy_headers() -> bool:
     return _env("TRUST_PROXY_HEADERS").strip().lower() in ("1", "true", "yes")
+
+
+def data_dir() -> str:
+    return _env("DATA_DIR") or os.path.dirname(state_file_path()) or "."
+
+
+def attachments_dir() -> str:
+    return os.path.join(data_dir(), "attachments")
+
+
+def public_base_url() -> str:
+    """웹훅에 넣을 릴레이 주소. Render 는 RENDER_EXTERNAL_URL 을 자동으로 넣어 준다."""
+    return (_env("PUBLIC_BASE_URL") or _env("RENDER_EXTERNAL_URL")).rstrip("/")
+
+
+def sanitize_filename(name: str) -> str:
+    """경로·제어문자를 빼고 안전한 파일 이름만 남긴다(경로 순회 방지). 디스크에는 이 이름을 쓰지 않는다."""
+    name = (name or "").replace("\\", "/").split("/")[-1]
+    name = "".join(ch for ch in name if ch.isprintable() and ch not in '<>:"|?*')
+    name = name.strip().strip(".").strip()
+    if not name:
+        name = "file"
+    if len(name) > 120:
+        base, dot, ext = name.rpartition(".")
+        name = (base[: 120 - len(ext) - 1] + "." + ext) if dot and len(ext) <= 10 else name[:120]
+    return name
+
+
+def sanitize_content_type(value: Optional[str], name: str) -> str:
+    ct = (value or "").split(";")[0].strip().lower()
+    if not re.fullmatch(r"[a-z0-9][a-z0-9!#$&^_.+-]*/[a-z0-9][a-z0-9!#$&^_.+-]*", ct or "-"):
+        import mimetypes
+
+        ct = (mimetypes.guess_type(name)[0] or "application/octet-stream").lower()
+    return ct
+
+
+def is_text_like(content_type: str, name: str) -> bool:
+    return (
+        content_type.startswith("text/")
+        or content_type in ("application/json", "application/xml", "application/x-yaml", "application/csv")
+        or name.lower().endswith(TEXT_EXTENSIONS)
+    )
+
+
+def make_text_preview(data: bytes, content_type: str, name: str) -> Optional[str]:
+    if not is_text_like(content_type, name) or b"\x00" in data[:4096]:
+        return None
+    text = data[: TEXT_PREVIEW_CHARS * 4].decode("utf-8", errors="replace")
+    text = "".join(ch for ch in text if ch in "\n\t" or ch.isprintable())
+    return text[:TEXT_PREVIEW_CHARS]
+
+
+def attachment_paths(att_id: str) -> tuple[str, str]:
+    if not ATTACHMENT_ID_RE.match(att_id or ""):
+        raise ValueError("bad attachment id")
+    base = os.path.join(attachments_dir(), att_id)
+    return base, base + ".json"
+
+
+def save_attachment(data: bytes, name: str, content_type: Optional[str], uploaded_by: str) -> dict[str, Any]:
+    clean = sanitize_filename(name)
+    ct = sanitize_content_type(content_type, clean)
+    att_id = uuid.uuid4().hex
+    meta = {
+        "id": att_id,
+        "name": clean,
+        "content_type": ct,
+        "size": len(data),
+        "is_image": ct in INLINE_IMAGE_TYPES,
+        "text_preview": make_text_preview(data, ct, clean),
+        "created_at": now_iso(),
+        "uploaded_by": uploaded_by,
+    }
+    os.makedirs(attachments_dir(), exist_ok=True)
+    blob_path, meta_path = attachment_paths(att_id)
+    for path, payload in ((blob_path, data), (meta_path, json.dumps(meta, ensure_ascii=False).encode("utf-8"))):
+        tmp = f"{path}.{uuid.uuid4().hex[:8]}.tmp"
+        with open(tmp, "wb") as fh:
+            fh.write(payload)
+        os.replace(tmp, path)
+    return meta
+
+
+def load_attachment_meta(att_id: str) -> Optional[dict[str, Any]]:
+    try:
+        _, meta_path = attachment_paths(att_id)
+        with open(meta_path, encoding="utf-8") as fh:
+            return json.load(fh)
+    except (ValueError, OSError):
+        return None
+
+
+def public_attachment(meta: dict[str, Any]) -> dict[str, Any]:
+    """메시지·백업에 넣는 메타데이터(올린 쪽 정보는 빼고 다운로드 경로를 붙인다)."""
+    return {
+        "id": meta["id"],
+        "name": meta["name"],
+        "content_type": meta["content_type"],
+        "size": meta["size"],
+        "is_image": bool(meta.get("is_image")),
+        "text_preview": meta.get("text_preview"),
+        "created_at": meta.get("created_at"),
+        "download_path": f"/api/attachments/{meta['id']}",
+    }
+
+
+def attachments_for_ai(item: dict[str, Any]) -> list[dict[str, Any]]:
+    """AI 에게 넘길 첨부 목록(파일명, 타입, 크기, 다운로드 경로/URL, 텍스트면 미리보기)."""
+    base = public_base_url()
+    out = []
+    for att in item.get("attachments") or []:
+        entry = {
+            "id": att["id"],
+            "name": att["name"],
+            "content_type": att["content_type"],
+            "size": att["size"],
+            "is_image": att.get("is_image", False),
+            "download_path": att["download_path"],
+        }
+        if base:
+            entry["url"] = base + att["download_path"]
+        if att.get("text_preview"):
+            entry["text_preview"] = att["text_preview"]
+        out.append(entry)
+    return out
+
+
+def describe_attachments(item: dict[str, Any]) -> str:
+    lines = []
+    for att in attachments_for_ai(item):
+        line = f"- {att['name']} ({att['content_type']}, {att['size']} bytes) {att.get('url') or att['download_path']}"
+        if att.get("text_preview"):
+            line += "\n  미리보기: " + att["text_preview"][:500].replace("\n", "\n  ")
+        lines.append(line)
+    return "\n".join(lines)
 
 
 class StateUnavailable(Exception):
@@ -409,9 +557,18 @@ def post_grokbot_webhook(item: dict[str, Any]) -> bool:
         return False
     import urllib.request
 
+    payload: dict[str, Any] = {
+        "event": "grokbot_pending",
+        "id": item["id"],
+        "source": "grokbot",
+        "created_at": item["created_at"],
+    }
+    if item.get("attachments"):
+        payload["attachments"] = attachments_for_ai(item)
     body = json.dumps(
-        {"event": "grokbot_pending", "id": item["id"], "source": "grokbot", "created_at": item["created_at"]},
+        payload,
         separators=(",", ":"),
+        ensure_ascii=False,
     ).encode("utf-8")
     req = urllib.request.Request(
         url,
@@ -458,7 +615,12 @@ def post_claude_trigger(item: dict[str, Any]) -> bool:
         "답은 릴레이 POST /api/muse-chat/reply {id, reply} 로 올려 주세요.\n\n"
         f"{item['message']}"
     )
-    body = json.dumps({"text": text}, ensure_ascii=False).encode("utf-8")
+    if item.get("attachments"):
+        text += (
+            "\n\n[첨부 파일] (받으려면 X-API-Key 헤더로 GET)\n" + describe_attachments(item)
+        )
+    body_payload: dict[str, Any] = {"text": text}
+    body = json.dumps(body_payload, ensure_ascii=False).encode("utf-8")
     req = urllib.request.Request(url, data=body, method="POST", headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=CLAUDE_TRIGGER_TIMEOUT_SECONDS) as resp:  # noqa: S310
@@ -509,11 +671,13 @@ class GoogleAuthBody(BaseModel):
 
 
 class SendBody(BaseModel):
-    message: str = Field(min_length=1, max_length=8000)
+    # 첨부가 있으면 글이 비어도 된다(검증은 send 에서).
+    message: str = Field(default="", max_length=8000)
     source: Literal["web", "agent-room", "pickle", "grokbot", "claude"] = "web"
     meeting_turns: int = Field(default=1, ge=1, le=10)
     # 어느 화면에서 보냈는지(directive=비서실 지시, chat=개별 대화). 없으면 예전과 같다.
     channel: Optional[Literal["directive", "chat"]] = None
+    attachment_ids: Optional[list[str]] = Field(default=None, max_length=MAX_ATTACHMENTS_PER_MESSAGE)
 
 
 class ReplyBody(BaseModel):
@@ -586,6 +750,7 @@ def create_app() -> FastAPI:
         allow_origins=allowed_origins(),
         allow_methods=["GET", "POST", "OPTIONS"],
         allow_headers=["Authorization", "Content-Type", "X-API-Key"],
+        expose_headers=["Content-Disposition"],
         max_age=600,
     )
 
@@ -676,6 +841,14 @@ def create_app() -> FastAPI:
         if not principal.is_session and (target in SESSION_ONLY_TARGETS or target not in principal.sources):
             # [검토 수정] 처리기 키로는 그록봇·클로드에게 일을 넣을 수 없고, 자기 차례 source 로만 보낼 수 있다.
             raise HTTPException(403, "this key cannot send to that source")
+        attachments: list[dict[str, Any]] = []
+        for att_id in dict.fromkeys(body.attachment_ids or []):
+            meta = load_attachment_meta(att_id)
+            if meta is None:
+                raise HTTPException(404, f"attachment not found: {att_id[:40]}")
+            attachments.append(public_attachment(meta))
+        if not body.message.strip() and not attachments:
+            raise HTTPException(400, "message or attachment required")
         with store.lock:
             items = store.load()
             if body.meeting_turns >= 2:
@@ -683,7 +856,7 @@ def create_app() -> FastAPI:
                     body.message,
                     "agent-room",
                     meeting_id=uuid.uuid4().hex,
-                    topic=body.message,
+                    topic=body.message.strip() or "(첨부 파일)",
                     turn_index=1,
                     max_turns=body.meeting_turns,
                     turns_left=body.meeting_turns - 1,
@@ -692,6 +865,8 @@ def create_app() -> FastAPI:
                 item = new_item(body.message, body.source)
             if body.channel:
                 item["channel"] = body.channel
+            if attachments:
+                item["attachments"] = attachments
             if item["source"] in WAKERS:
                 item["last_wake_at"] = item["created_at"]
                 item["wake_count"] = 1
@@ -700,6 +875,85 @@ def create_app() -> FastAPI:
         if item["source"] in WAKERS and WAKERS[item["source"]][0]():
             run_background(wake, dict(item))
         return {"ok": True, "item": item}
+
+    @app.post("/api/attachments")
+    async def upload_attachment(request: Request, principal: Principal = Depends(require_any)) -> dict[str, Any]:
+        """파일 1개 올리기. multipart/form-data(file) 또는 JSON {name, content_type, data_base64}."""
+        try:
+            declared = int(request.headers.get("content-length") or 0)
+        except ValueError:
+            declared = 0
+        if declared > MAX_ATTACHMENT_BYTES * 4 // 3 + 64 * 1024:
+            raise HTTPException(413, "file too large (max 5MB)")
+        ctype = (request.headers.get("content-type") or "").lower()
+        if ctype.startswith("multipart/form-data"):
+            form = await request.form()
+            upload = form.get("file")
+            if upload is None or isinstance(upload, str):
+                raise HTTPException(400, "file field required")
+            chunks, total = [], 0
+            while True:
+                chunk = await upload.read(256 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > MAX_ATTACHMENT_BYTES:
+                    await upload.close()
+                    raise HTTPException(413, "file too large (max 5MB)")
+                chunks.append(chunk)
+            await upload.close()
+            data, name, content_type = b"".join(chunks), upload.filename or "file", upload.content_type
+        elif ctype.startswith("application/json"):
+            try:
+                payload = await request.json()
+                encoded = str(payload.get("data_base64") or "")
+                if "," in encoded[:100] and encoded.startswith("data:"):
+                    encoded = encoded.split(",", 1)[1]
+                if len(encoded) > MAX_ATTACHMENT_BYTES * 4 // 3 + 8:
+                    raise HTTPException(413, "file too large (max 5MB)")
+                data = base64.b64decode(encoded, validate=True)
+                name, content_type = str(payload.get("name") or "file"), payload.get("content_type")
+            except HTTPException:
+                raise
+            except Exception:
+                raise HTTPException(400, "invalid JSON body (name, content_type, data_base64)")
+        else:
+            raise HTTPException(415, "use multipart/form-data or application/json")
+        if len(data) > MAX_ATTACHMENT_BYTES:
+            raise HTTPException(413, "file too large (max 5MB)")
+        if not data:
+            raise HTTPException(400, "empty file")
+        meta = save_attachment(data, name, content_type, principal.kind + ":" + principal.name)
+        return {"ok": True, "attachment": public_attachment(meta)}
+
+    @app.get("/api/attachments/{att_id}")
+    def download_attachment(att_id: str, _: Principal = Depends(require_any)) -> Any:
+        meta = load_attachment_meta(att_id)
+        blob_path = None
+        if meta is not None:
+            blob_path, _meta_path = attachment_paths(att_id)
+            if not os.path.exists(blob_path):
+                blob_path = None
+        if meta is None or blob_path is None:
+            # Render 재시작으로 디스크가 비면 여기로 온다(메타데이터는 메시지에 남아 있어도 본문은 없다).
+            return JSONResponse({"detail": "attachment not found (file may have expired)"}, status_code=404)
+        import urllib.parse
+
+        inline = bool(meta.get("is_image")) and meta.get("content_type") in INLINE_IMAGE_TYPES
+        quoted = urllib.parse.quote(meta["name"], safe="")
+        ascii_name = "".join(ch if ch.isascii() and ch not in '"\\' else "_" for ch in meta["name"]) or "file"
+        disposition = f"{'inline' if inline else 'attachment'}; filename=\"{ascii_name}\"; filename*=UTF-8''{quoted}"
+        media_type = meta["content_type"] if inline else (meta["content_type"] or "application/octet-stream")
+        return FileResponse(
+            blob_path,
+            media_type=media_type,
+            headers={
+                "Content-Disposition": disposition,
+                "X-Content-Type-Options": "nosniff",
+                "Content-Security-Policy": "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; sandbox",
+                "Cache-Control": "private, max-age=3600",
+            },
+        )
 
     @app.get("/api/muse-chat/signal")
     def signal(source: Optional[str] = None, principal: Principal = Depends(require_key)) -> dict[str, Any]:
@@ -753,6 +1007,8 @@ def create_app() -> FastAPI:
                         max_turns=item["max_turns"],
                         turns_left=turns_left - 1,
                     )
+                    if item.get("attachments"):
+                        nxt["attachments"] = item["attachments"]
                     items.append(nxt)
             store.save(items)
         return {"ok": True, "duplicate": False, "item": item, "next": nxt}
