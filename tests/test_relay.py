@@ -1,5 +1,6 @@
 import json
 import os
+from datetime import datetime, timedelta, timezone
 import stat
 import subprocess
 import threading
@@ -36,6 +37,9 @@ def client(env):
 
 
 KEYH = {"X-API-Key": KEY}
+# [C-1213-02] 그록봇 항목은 GROKBOT_API_KEY 로만 읽고 답한다(공용 키는 web·agent-room·pickle 만).
+GROK_KEY = "test-grokbot-key-0123456789"
+GROKH = {"X-API-Key": GROK_KEY}
 
 
 def fake_google(monkeypatch, claims):
@@ -315,7 +319,9 @@ def test_prune_keeps_unacked_and_pending_even_over_limit():
     items = []
     for n in range(120):
         items.append(
-            {"id": str(n), "status": "pending" if n % 2 else "done", "acked": False, "created_at": f"{n:04d}"}
+            # [C-1213-02] 14일(RETENTION_DAYS) 안의 완료 항목이라야 ack 안 됐을 때 남는다 -> 최근 시각으로 만든다
+            {"id": str(n), "status": "pending" if n % 2 else "done", "acked": False,
+             "created_at": (datetime.now(timezone.utc) + timedelta(seconds=n)).isoformat(timespec="milliseconds")}
         )
     assert len(relay.Store.prune(items)) == 120
 
@@ -491,13 +497,17 @@ def _capture_urlopen(monkeypatch, fail=False):
 
 
 def test_grokbot_source_created_without_webhook(client, sync_bg, monkeypatch):
+    monkeypatch.setenv("GROKBOT_API_KEY", GROK_KEY)
+    hdr = login(client, monkeypatch)  # [C-1213-02] 그록봇에게는 재성님 로그인으로만 보낸다
     calls = _capture_urlopen(monkeypatch)
-    res = client.post("/api/muse-chat/send", json={"message": "안녕 그록봇", "source": "grokbot"}, headers=KEYH)
+    res = client.post("/api/muse-chat/send", json={"message": "안녕 그록봇", "source": "grokbot"}, headers=hdr)
     assert res.status_code == 200
     assert res.json()["item"]["source"] == "grokbot"
     assert calls == []  # 웹훅 환경변수가 없으면 보내지 않는다
-    pend = client.get("/api/muse-chat/pending?source=grokbot", headers=KEYH).json()
+    pend = client.get("/api/muse-chat/pending?source=grokbot", headers=GROKH).json()
     assert pend["count"] == 1
+    # 공용 키로는 그록봇 항목을 콕 집어 볼 수 없다
+    assert client.get("/api/muse-chat/pending?source=grokbot", headers=KEYH).status_code == 403
     # 기존 피클/뮤즈 대기열에는 섞이지 않는다
     assert client.get("/api/muse-chat/pending?source=pickle", headers=KEYH).json()["count"] == 0
     assert client.get("/api/muse-chat/pending?source=web,agent-room", headers=KEYH).json()["count"] == 0
@@ -507,8 +517,9 @@ def test_grokbot_webhook_signed_and_sent_exactly_once(client, sync_bg, monkeypat
     secret = "whsec-unit-test"
     monkeypatch.setenv("GROKBOT_WEBHOOK_URL", "https://hooks.example.test/grokbot")
     monkeypatch.setenv("GROKBOT_WEBHOOK_SECRET", secret)
+    hdr = login(client, monkeypatch)  # [C-1213-02]
     calls = _capture_urlopen(monkeypatch)
-    res = client.post("/api/muse-chat", json={"message": "질문", "source": "grokbot"}, headers=KEYH)
+    res = client.post("/api/muse-chat", json={"message": "질문", "source": "grokbot"}, headers=hdr)
     assert res.status_code == 200
     item = res.json()["item"]
     assert len(calls) == 1
@@ -535,11 +546,13 @@ def test_grokbot_webhook_signed_and_sent_exactly_once(client, sync_bg, monkeypat
 def test_grokbot_webhook_failure_no_retry_and_still_200(client, sync_bg, monkeypatch):
     monkeypatch.setenv("GROKBOT_WEBHOOK_URL", "https://hooks.example.test/grokbot")
     monkeypatch.setenv("GROKBOT_WEBHOOK_SECRET", "s")
+    monkeypatch.setenv("GROKBOT_API_KEY", GROK_KEY)
+    hdr = login(client, monkeypatch)  # [C-1213-02]
     calls = _capture_urlopen(monkeypatch, fail=True)
-    res = client.post("/api/muse-chat/send", json={"message": "질문", "source": "grokbot"}, headers=KEYH)
+    res = client.post("/api/muse-chat/send", json={"message": "질문", "source": "grokbot"}, headers=hdr)
     assert res.status_code == 200 and res.json()["ok"] is True
     assert len(calls) == 1  # 실패해도 다시 보내지 않는다
-    assert client.get("/api/muse-chat/pending?source=grokbot", headers=KEYH).json()["count"] == 1
+    assert client.get("/api/muse-chat/pending?source=grokbot", headers=GROKH).json()["count"] == 1
 
 
 def test_sign_webhook_format():
@@ -550,17 +563,18 @@ def test_sign_webhook_format():
 
 # ------------------------------------------------------------------ chat history
 def test_chat_history_keeps_acked_and_orders(client, monkeypatch):
+    monkeypatch.setenv("GROKBOT_API_KEY", GROK_KEY)
+    hdr = login(client, monkeypatch)  # [C-1213-02] 그록봇에게는 로그인으로 보내고, 답·ack 는 그록봇 키로
     ids = []
     for n in range(3):
         r = client.post("/api/muse-chat/send", json={"message": f"q{n}", "source": "grokbot", "channel": "chat"},
-                        headers=KEYH)
+                        headers=hdr)
         ids.append(r.json()["item"]["id"])
         time.sleep(0.002)
     client.post("/api/muse-chat/send", json={"message": "다른 AI", "source": "pickle"}, headers=KEYH)
     client.post("/api/muse-chat/send", json={"message": "회의", "meeting_turns": 4}, headers=KEYH)
-    client.post("/api/muse-chat/reply", json={"id": ids[0], "reply": "a0"}, headers=KEYH)
-    client.post("/api/muse-chat/ack", json={"id": ids[0]}, headers=KEYH)
-    hdr = login(client, monkeypatch)
+    client.post("/api/muse-chat/reply", json={"id": ids[0], "reply": "a0"}, headers=GROKH)
+    client.post("/api/muse-chat/ack", json={"id": ids[0]}, headers=GROKH)
     hist = client.get("/api/chat/history?source=grokbot&limit=50", headers=hdr).json()
     assert [i["id"] for i in hist["items"]] == ids
     first = hist["items"][0]
@@ -568,7 +582,8 @@ def test_chat_history_keeps_acked_and_orders(client, monkeypatch):
     assert first["channel"] == "chat"
     assert hist["items"][1]["status"] == "pending"
     # X-API-Key 도 허용, limit 은 최근 것만
-    lim = client.get("/api/chat/history?source=grokbot&limit=2", headers=KEYH).json()
+    lim = client.get("/api/chat/history?source=grokbot&limit=2", headers=GROKH).json()
+    assert client.get("/api/chat/history?source=grokbot", headers=KEYH).status_code == 403
     assert [i["id"] for i in lim["items"]] == ids[1:]
     assert client.get("/api/chat/history?source=pickle", headers=KEYH).json()["count"] == 1
     web = client.get("/api/chat/history?source=agent-room", headers=KEYH).json()
@@ -585,7 +600,8 @@ def test_health_verbose_flags_only(client, monkeypatch):
     monkeypatch.setenv("GITHUB_GIST_ID", "gid123")
     monkeypatch.setenv("GITHUB_GIST_TOKEN", "tok-secret-value")
     body = client.get("/health?verbose=1").json()
-    assert body == {"ok": True, "gist_backup": True, "grokbot_webhook": False}
+    assert body == {"ok": True, "gist_backup": True, "gist_backup_blocked": False, "grokbot_webhook": False,
+                    "claude_trigger": False}
     assert "tok-secret-value" not in json.dumps(body) and "gid123" not in json.dumps(body)
 
 
@@ -593,7 +609,8 @@ def test_health_verbose_flags_only(client, monkeypatch):
 def test_gist_backup_contains_all_items_and_restore(env, sync_bg, monkeypatch):
     monkeypatch.setenv("GITHUB_GIST_ID", "gist-abc")
     monkeypatch.setenv("GITHUB_GIST_TOKEN", "tok")
-    gist_store = {}
+    # [C-1213-02] Gist 복원이 실패하면 503 이므로, 처음부터 빈 백업 파일이 있는 Gist 로 시작한다
+    gist_store = {"ai_office_state.json": {"content": "[]"}}
 
     def _urlopen(req, timeout=None):
         assert req.full_url == "https://api.github.com/gists/gist-abc"
@@ -606,7 +623,8 @@ def test_gist_backup_contains_all_items_and_restore(env, sync_bg, monkeypatch):
     import urllib.request
     monkeypatch.setattr(urllib.request, "urlopen", _urlopen)
     c = TestClient(relay.create_app())
-    c.post("/api/muse-chat/send", json={"message": "그록봇 질문", "source": "grokbot"}, headers=KEYH)
+    hdr = login(c, monkeypatch)  # [C-1213-02] 그록봇 전송·전체 피드는 재성님 로그인으로
+    c.post("/api/muse-chat/send", json={"message": "그록봇 질문", "source": "grokbot"}, headers=hdr)
     c.post("/api/muse-chat/send", json={"message": "피클 질문", "source": "pickle"}, headers=KEYH)
     c.post("/api/muse-chat/send", json={"message": "회의 주제", "meeting_turns": 4}, headers=KEYH)
     backed = json.loads(gist_store["ai_office_state.json"]["content"])
@@ -616,9 +634,9 @@ def test_gist_backup_contains_all_items_and_restore(env, sync_bg, monkeypatch):
     # 서버가 재시작되어 상태 파일이 사라지면 Gist 에서 되살린다
     os.remove(env / "state.json")
     c2 = TestClient(relay.create_app())
-    feed = c2.get("/api/agent-chat/feed", headers=KEYH).json()
+    feed = c2.get("/api/agent-chat/feed", headers=hdr).json()
     assert feed["count"] == 3
-    assert c2.get("/api/chat/history?source=grokbot", headers=KEYH).json()["count"] == 1
+    assert c2.get("/api/chat/history?source=grokbot", headers=hdr).json()["count"] == 1
 
 
 def test_gist_legacy_env_names_still_work(env, monkeypatch):

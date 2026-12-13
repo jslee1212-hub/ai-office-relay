@@ -14,7 +14,7 @@ import os
 import threading
 import time
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Literal, Optional
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
@@ -22,12 +22,26 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
-SOURCES = ("web", "agent-room", "pickle", "grokbot")
-HISTORY_SOURCES = ("web", "pickle", "grokbot", "agent-room")
+SOURCES = ("web", "agent-room", "pickle", "grokbot", "claude")
+HISTORY_SOURCES = ("web", "pickle", "grokbot", "agent-room", "claude")
+# 재성님 로그인으로만 일을 넣을 수 있는 대상(데이터·도구 권한이 큰 AI). 처리기 키로는 못 보낸다.
+SESSION_ONLY_TARGETS = ("grokbot", "claude")
+CLAUDE_TRIGGER_TIMEOUT_SECONDS = 10
 GIST_FILE = "ai_office_state.json"
 WEBHOOK_TIMEOUT_SECONDS = 5
 log = logging.getLogger("ai_office_relay")
 MAX_ITEMS = 100
+# [검토 수정 2026-12-13] 처리기별 키: 키마다 다룰 수 있는 source 를 묶는다.
+KEY_SCOPES = {
+    "muse": ("MUSE_API_KEY", ("web", "agent-room")),
+    "pickle": ("PICKLE_API_KEY", ("pickle",)),
+    "grokbot": ("GROKBOT_API_KEY", ("grokbot",)),
+    "claude": ("CLAUDE_API_KEY", ("claude",)),
+}
+# 예전 공용 키(RELAY_SHARED_KEY)는 이전 기간에만 쓴다. 그록봇 항목은 다룰 수 없다.
+LEGACY_KEY_SOURCES = ("web", "agent-room", "pickle")
+REWAKE_MIN_SECONDS = 600  # 사람이 누르는 '다시 깨우기'는 항목당 10분에 한 번
+SHRINK_GUARD_MIN = 10  # 백업 항목이 이 수 이상일 때, 절반 아래로 줄어든 저장은 Gist 에 올리지 않는다
 # 로그인 유지 30일 (2026-12-13). 환경변수 SESSION_TTL_SECONDS 가 있으면 그 값을 쓴다.
 SESSION_TTL_DEFAULT_SECONDS = 30 * 24 * 60 * 60
 
@@ -66,6 +80,50 @@ def rate_limit_per_min() -> int:
 
 def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+
+
+def retention_days() -> int:
+    try:
+        return max(1, int(_env("RETENTION_DAYS", "14")))
+    except ValueError:
+        return 14
+
+
+def trust_proxy_headers() -> bool:
+    return _env("TRUST_PROXY_HEADERS").strip().lower() in ("1", "true", "yes")
+
+
+class StateUnavailable(Exception):
+    """상태를 믿을 수 없을 때(파일 손상, 복원 실패). 빈 목록으로 덮어쓰지 않으려고 요청을 503 으로 막는다."""
+
+
+class Principal:
+    """요청한 쪽. kind 는 session(재성님 로그인) 또는 key(처리기)."""
+
+    def __init__(self, kind: str, name: str, sources: tuple[str, ...]) -> None:
+        self.kind = kind
+        self.name = name
+        self.sources = frozenset(sources)
+
+    @property
+    def is_session(self) -> bool:
+        return self.kind == "session"
+
+
+def key_principal(x_api_key: Optional[str]) -> Optional[Principal]:
+    """X-API-Key 값으로 처리기를 찾는다. 모르는 키면 None."""
+    if not x_api_key:
+        return None
+    given = x_api_key.encode()
+    found: Optional[Principal] = None
+    for name, (env_name, sources) in KEY_SCOPES.items():
+        value = _env(env_name)
+        if value and hmac.compare_digest(given, value.encode()) and found is None:
+            found = Principal("key", name, sources)
+    legacy = _env("RELAY_SHARED_KEY")
+    if found is None and legacy and hmac.compare_digest(given, legacy.encode()):
+        found = Principal("key", "legacy", LEGACY_KEY_SOURCES)
+    return found
 
 
 # ---------------------------------------------------------------- sessions
@@ -154,24 +212,51 @@ class Store:
         self._snap_lock = threading.Lock()
         self._snap_latest: Optional[tuple[tuple[str, str], str]] = None
         self._snap_running = False
+        self._last_snapshot_count: Optional[int] = None
+        self.backup_blocked = False
 
     # --- file io
     def load(self) -> list[dict[str, Any]]:
+        """상태를 읽는다. 믿을 수 없는 상태면 빈 목록 대신 StateUnavailable 을 던진다(백업 덮어쓰기 방지)."""
         path = state_file_path()
         try:
             with open(path, encoding="utf-8") as fh:
                 data = json.load(fh)
-            return data if isinstance(data, list) else []
+            if not isinstance(data, list):
+                raise ValueError("state is not a list")
+            if self._last_snapshot_count is None:
+                self._last_snapshot_count = len(data)
+            return data
         except FileNotFoundError:
+            if not self._gist_cfg():
+                return []
             restored = self._restore_snapshot()
-            if restored:
-                self.save(restored)
+            if restored is None:
+                log.error("state file missing and gist restore failed; refusing writes")
+                raise StateUnavailable("state restore failed")
+            self._last_snapshot_count = len(restored)
+            self._write_file(restored)
             return restored
-        except (json.JSONDecodeError, OSError):
-            return []
+        except (ValueError, OSError) as exc:  # JSONDecodeError 는 ValueError
+            log.error("state file unreadable: %s", type(exc).__name__)
+            self._quarantine(path)
+            if self._gist_cfg():
+                restored = self._restore_snapshot()
+                if restored is not None:
+                    self._last_snapshot_count = len(restored)
+                    self._write_file(restored)
+                    return restored
+            raise StateUnavailable("state file unreadable")
 
-    def save(self, items: list[dict[str, Any]]) -> None:
-        items = self.prune(items)
+    @staticmethod
+    def _quarantine(path: str) -> None:
+        """깨진 파일은 지우지 않고 옆으로 옮겨 둔다(원인 확인용)."""
+        try:
+            os.replace(path, f"{path}.corrupt.{int(time.time())}")
+        except OSError:
+            pass
+
+    def _write_file(self, items: list[dict[str, Any]]) -> None:
         path = state_file_path()
         directory = os.path.dirname(path) or "."
         os.makedirs(directory, exist_ok=True)
@@ -181,14 +266,31 @@ class Store:
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp, path)
+
+    def save(self, items: list[dict[str, Any]]) -> None:
+        items = self.prune(items)
+        self._write_file(items)
         self._snapshot_async(items)
 
     @staticmethod
     def prune(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """최대 100개 유지. pending 과 acked 되지 않은 항목은 지우지 않는다."""
+        """최대 100개 유지. pending 은 지우지 않는다.
+
+        [검토 수정] 자동 회의 탭 항목(meeting, agent-room)은 화면에서 ack 되지 않으므로 완료되면 정리 대상에 넣고,
+        ack 안 된 완료 항목도 RETENTION_DAYS(기본 14일)가 지나면 정리 대상에 넣는다.
+        """
         if len(items) <= MAX_ITEMS:
             return items
-        removable = [i for i in items if i["status"] == "done" and i.get("acked")]
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=retention_days())).isoformat(timespec="milliseconds")
+
+        def can_drop(i: dict[str, Any]) -> bool:
+            if i["status"] != "done":
+                return False
+            if i.get("acked") or i.get("meeting_id") or i.get("source") == "agent-room":
+                return True
+            return (i.get("replied_at") or i["created_at"]) < cutoff
+
+        removable = [i for i in items if can_drop(i)]
         removable.sort(key=lambda i: i["created_at"])
         drop = set()
         for item in removable:
@@ -214,6 +316,15 @@ class Store:
         cfg = self._gist_cfg()
         if not cfg:
             return
+        count = len(items)
+        last = self._last_snapshot_count
+        if last is not None and last >= SHRINK_GUARD_MIN and count < last / 2:
+            # [검토 수정] 갑자기 절반 아래로 줄어든 상태는 사고일 가능성이 커서 백업을 덮어쓰지 않는다.
+            self.backup_blocked = True
+            log.error("gist backup skipped: item count dropped %s -> %s", last, count)
+            return
+        self.backup_blocked = False
+        self._last_snapshot_count = count
         payload = json.dumps(items, ensure_ascii=False)
         with self._snap_lock:
             self._snap_latest = (cfg, payload)
@@ -249,10 +360,11 @@ class Store:
         except Exception as exc:  # 백업 실패는 서비스에 영향을 주지 않는다
             log.warning("gist backup failed: %s", type(exc).__name__)
 
-    def _restore_snapshot(self) -> list[dict[str, Any]]:
+    def _restore_snapshot(self) -> Optional[list[dict[str, Any]]]:
+        """Gist 에서 읽는다. 실패하면 None(빈 목록과 구별한다)."""
         cfg = self._gist_cfg()
         if not cfg:
-            return []
+            return None
         import urllib.request
 
         gist, token = cfg
@@ -264,9 +376,10 @@ class Store:
             data = json.loads(urllib.request.urlopen(req, timeout=10).read().decode())  # noqa: S310
             content = data["files"][GIST_FILE]["content"]
             items = json.loads(content)
-            return items if isinstance(items, list) else []
-        except Exception:
-            return []
+            return items if isinstance(items, list) else None
+        except Exception as exc:
+            log.error("gist restore failed: %s", type(exc).__name__)
+            return None
 
 
 def run_background(fn: Any, *args: Any) -> None:
@@ -316,6 +429,56 @@ def post_grokbot_webhook(item: dict[str, Any]) -> bool:
         return False
 
 
+def claude_trigger_enabled() -> bool:
+    return bool(_env("CLAUDE_TRIGGER_URL") and _env("CLAUDE_TRIGGER_TOKEN"))
+
+
+def post_claude_trigger(item: dict[str, Any]) -> bool:
+    """클로드 루틴을 딱 한 번 깨운다(C-1213-01: 재시도 없음). 실패하면 로그만 남긴다.
+
+    CLAUDE_TRIGGER_URL: 루틴 실행(fire) 주소, CLAUDE_TRIGGER_TOKEN: 그 루틴의 API 토큰.
+    CLAUDE_TRIGGER_EXTRA_HEADERS: 필요하면 JSON 객체로 추가 헤더(예: API 버전 헤더). 그록봇이 쓰는 호출과 맞춘다.
+    본문 text 에는 재성님이 쓴 글과 항목 id 만 넣는다(재성님 로그인으로만 만들 수 있는 항목).
+    """
+    url, token = _env("CLAUDE_TRIGGER_URL"), _env("CLAUDE_TRIGGER_TOKEN")
+    if not (url and token):
+        return False
+    import urllib.request
+
+    headers = {"Content-Type": "application/json", "Authorization": f"Bearer {token}"}
+    try:
+        extra = json.loads(_env("CLAUDE_TRIGGER_EXTRA_HEADERS") or "{}")
+        if isinstance(extra, dict):
+            headers.update({str(k): str(v) for k, v in extra.items()})
+    except ValueError:
+        log.warning("CLAUDE_TRIGGER_EXTRA_HEADERS is not valid JSON; ignored")
+    text = (
+        "[AI 비서실] 재성님이 대시보드 '개별 대화 > 클로드'에 쓴 글입니다.\n"
+        f"item_id: {item['id']}\n"
+        "답은 릴레이 POST /api/muse-chat/reply {id, reply} 로 올려 주세요.\n\n"
+        f"{item['message']}"
+    )
+    body = json.dumps({"text": text}, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(url, data=body, method="POST", headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=CLAUDE_TRIGGER_TIMEOUT_SECONDS) as resp:  # noqa: S310
+            resp.read()
+        log.info("claude trigger fired for %s", item["id"])
+        return True
+    except Exception as exc:
+        log.warning("claude trigger failed for %s (no retry): %s", item["id"], type(exc).__name__)
+        return False
+
+
+WAKERS = {"grokbot": (grokbot_webhook_enabled, "post_grokbot_webhook"), "claude": (claude_trigger_enabled, "post_claude_trigger")}
+
+
+def wake(item: dict[str, Any]) -> bool:
+    """항목 source 에 맞는 깨우기를 한 번 보낸다(테스트에서 바꿔 끼울 수 있게 이름으로 찾는다)."""
+    enabled, fn_name = WAKERS[item["source"]]
+    return bool(enabled() and globals()[fn_name](item))
+
+
 def new_item(message: str, source: str, **meeting: Any) -> dict[str, Any]:
     item = {
         "id": uuid.uuid4().hex,
@@ -347,7 +510,7 @@ class GoogleAuthBody(BaseModel):
 
 class SendBody(BaseModel):
     message: str = Field(min_length=1, max_length=8000)
-    source: Literal["web", "agent-room", "pickle", "grokbot"] = "web"
+    source: Literal["web", "agent-room", "pickle", "grokbot", "claude"] = "web"
     meeting_turns: int = Field(default=1, ge=1, le=10)
     # 어느 화면에서 보냈는지(directive=비서실 지시, chat=개별 대화). 없으면 예전과 같다.
     channel: Optional[Literal["directive", "chat"]] = None
@@ -363,6 +526,15 @@ class AckBody(BaseModel):
     ids: Optional[list[str]] = None
 
 
+class FailBody(BaseModel):
+    id: str
+    reason: str = Field(min_length=1, max_length=500)
+
+
+class RewakeBody(BaseModel):
+    id: str
+
+
 # ---------------------------------------------------------------- app
 def create_app() -> FastAPI:
     app = FastAPI(title="AI Office Relay", docs_url=None, redoc_url=None)
@@ -370,15 +542,34 @@ def create_app() -> FastAPI:
     hits: dict[str, list[float]] = {}
     hits_lock = threading.Lock()
 
+    @app.exception_handler(StateUnavailable)
+    async def state_unavailable(_request: Request, _exc: StateUnavailable):  # type: ignore[no-untyped-def]
+        return JSONResponse({"detail": "state unavailable (restore failed); writes are blocked"}, status_code=503)
+
+    def rate_key(request: Request) -> str:
+        """[검토 수정] 처리기는 키별로, 사람은 실제 접속 IP 별로 센다(Render 프록시 IP 하나로 묶이지 않게)."""
+        principal = key_principal(request.headers.get("x-api-key"))
+        if principal is not None:
+            return "key:" + principal.name
+        if trust_proxy_headers():
+            forwarded = request.headers.get("x-forwarded-for", "")
+            first = forwarded.split(",")[0].strip()
+            if first:
+                return "ip:" + first
+        return "ip:" + (request.client.host if request.client else "unknown")
+
     # rate limit (CORS 보다 안쪽에 두어 429 응답에도 CORS 헤더가 붙는다)
     @app.middleware("http")
     async def rate_limit(request: Request, call_next):  # type: ignore[no-untyped-def]
         if request.method == "OPTIONS" or not request.url.path.startswith("/api/"):
             return await call_next(request)
-        key = request.client.host if request.client else "unknown"
+        key = rate_key(request)
         limit = rate_limit_per_min()
         now = time.time()
         with hits_lock:
+            if len(hits) > 1000:
+                for old_key in [k for k, v in hits.items() if not v or now - v[-1] >= 60]:
+                    hits.pop(old_key, None)
             window = [t for t in hits.get(key, []) if now - t < 60]
             if len(window) >= limit:
                 retry = max(1, int(60 - (now - window[0])) + 1)
@@ -399,26 +590,33 @@ def create_app() -> FastAPI:
     )
 
     # --- auth dependencies
-    def _key_ok(x_api_key: Optional[str]) -> bool:
-        shared = _env("RELAY_SHARED_KEY")
-        return bool(shared and x_api_key and hmac.compare_digest(x_api_key.encode(), shared.encode()))
+    def _session_principal(authorization: Optional[str]) -> Optional[Principal]:
+        if authorization and authorization.lower().startswith("bearer "):
+            email = verify_session_token(authorization[7:].strip())
+            if email:
+                return Principal("session", email, SOURCES)
+        return None
 
-    def require_key(x_api_key: Optional[str] = Header(default=None)) -> str:
-        if not _key_ok(x_api_key):
+    def require_key(x_api_key: Optional[str] = Header(default=None)) -> Principal:
+        principal = key_principal(x_api_key)
+        if principal is None:
             raise HTTPException(401, "invalid api key")
-        return "api-key"
+        return principal
 
     def require_any(
         authorization: Optional[str] = Header(default=None),
         x_api_key: Optional[str] = Header(default=None),
-    ) -> str:
-        if _key_ok(x_api_key):
-            return "api-key"
-        if authorization and authorization.lower().startswith("bearer "):
-            email = verify_session_token(authorization[7:].strip())
-            if email:
-                return email
-        raise HTTPException(401, "unauthorized")
+    ) -> Principal:
+        principal = key_principal(x_api_key) or _session_principal(authorization)
+        if principal is None:
+            raise HTTPException(401, "unauthorized")
+        return principal
+
+    def require_session(authorization: Optional[str] = Header(default=None)) -> Principal:
+        principal = _session_principal(authorization)
+        if principal is None:
+            raise HTTPException(401, "login required")
+        return principal
 
     def source_filter(source: Optional[str]) -> Optional[set[str]]:
         if not source:
@@ -429,13 +627,32 @@ def create_app() -> FastAPI:
             raise HTTPException(422, f"unknown source: {','.join(sorted(bad))}")
         return wanted
 
+    def scoped(principal: Principal, source: Optional[str]) -> set[str]:
+        """요청한 source 를 키 권한 안으로 좁힌다. 권한 밖을 콕 집어 요청하면 403."""
+        wanted = source_filter(source)
+        if wanted is None:
+            return set(principal.sources)
+        if not principal.is_session and wanted - principal.sources:
+            raise HTTPException(403, "source not allowed for this key")
+        return wanted & principal.sources
+
+    def check_item_scope(principal: Principal, item: dict[str, Any]) -> None:
+        if item["source"] not in principal.sources:
+            raise HTTPException(403, "item not allowed for this key")
+
     # --- routes
     @app.get("/health")
     def health(verbose: bool = False) -> dict[str, bool]:
         if not verbose:
             return {"ok": True}
         # 비밀값은 내보내지 않고 켜져 있는지만 알려 준다.
-        return {"ok": True, "gist_backup": gist_backup_enabled(), "grokbot_webhook": grokbot_webhook_enabled()}
+        return {
+            "ok": True,
+            "gist_backup": gist_backup_enabled(),
+            "gist_backup_blocked": store.backup_blocked,
+            "grokbot_webhook": grokbot_webhook_enabled(),
+            "claude_trigger": claude_trigger_enabled(),
+        }
 
     @app.post("/api/auth/google")
     def auth_google(body: GoogleAuthBody) -> dict[str, Any]:
@@ -444,8 +661,8 @@ def create_app() -> FastAPI:
         except Exception:
             raise HTTPException(401, "invalid google credential")
         email = str(claims.get("email", "")).lower()
-        verified = claims.get("email_verified", True)
-        if verified in (False, "false", "False"):
+        verified = claims.get("email_verified", False)
+        if verified not in (True, "true", "True"):
             raise HTTPException(401, "email not verified")
         if not email or email not in allowed_emails():
             raise HTTPException(403, "email not allowed")
@@ -454,7 +671,11 @@ def create_app() -> FastAPI:
 
     @app.post("/api/muse-chat")
     @app.post("/api/muse-chat/send")
-    def send(body: SendBody, _: str = Depends(require_any)) -> dict[str, Any]:
+    def send(body: SendBody, principal: Principal = Depends(require_any)) -> dict[str, Any]:
+        target = "agent-room" if body.meeting_turns >= 2 else body.source
+        if not principal.is_session and (target in SESSION_ONLY_TARGETS or target not in principal.sources):
+            # [검토 수정] 처리기 키로는 그록봇·클로드에게 일을 넣을 수 없고, 자기 차례 source 로만 보낼 수 있다.
+            raise HTTPException(403, "this key cannot send to that source")
         with store.lock:
             items = store.load()
             if body.meeting_turns >= 2:
@@ -471,17 +692,20 @@ def create_app() -> FastAPI:
                 item = new_item(body.message, body.source)
             if body.channel:
                 item["channel"] = body.channel
+            if item["source"] in WAKERS:
+                item["last_wake_at"] = item["created_at"]
+                item["wake_count"] = 1
             items.append(item)
             store.save(items)
-        if item["source"] == "grokbot" and grokbot_webhook_enabled():
-            run_background(post_grokbot_webhook, dict(item))
+        if item["source"] in WAKERS and WAKERS[item["source"]][0]():
+            run_background(wake, dict(item))
         return {"ok": True, "item": item}
 
     @app.get("/api/muse-chat/signal")
-    def signal(source: Optional[str] = None, _: str = Depends(require_key)) -> dict[str, Any]:
-        wanted = source_filter(source)
+    def signal(source: Optional[str] = None, principal: Principal = Depends(require_key)) -> dict[str, Any]:
+        wanted = scoped(principal, source)
         with store.lock:
-            pending = [i for i in store.load() if i["status"] == "pending" and (not wanted or i["source"] in wanted)]
+            pending = [i for i in store.load() if i["status"] == "pending" and i["source"] in wanted]
         return {
             "has_pending": bool(pending),
             "pending_count": len(pending),
@@ -489,20 +713,21 @@ def create_app() -> FastAPI:
         }
 
     @app.get("/api/muse-chat/pending")
-    def pending(source: Optional[str] = None, _: str = Depends(require_key)) -> dict[str, Any]:
-        wanted = source_filter(source)
+    def pending(source: Optional[str] = None, principal: Principal = Depends(require_key)) -> dict[str, Any]:
+        wanted = scoped(principal, source)
         with store.lock:
-            items = [i for i in store.load() if i["status"] == "pending" and (not wanted or i["source"] in wanted)]
+            items = [i for i in store.load() if i["status"] == "pending" and i["source"] in wanted]
         items.sort(key=lambda i: i["created_at"])
         return {"count": len(items), "items": items}
 
     @app.post("/api/muse-chat/reply")
-    def reply(body: ReplyBody, _: str = Depends(require_key)) -> dict[str, Any]:
+    def reply(body: ReplyBody, principal: Principal = Depends(require_key)) -> dict[str, Any]:
         with store.lock:
             items = store.load()
             item = next((i for i in items if i["id"] == body.id), None)
             if item is None:
                 raise HTTPException(404, "item not found")
+            check_item_scope(principal, item)
             if item["status"] == "done":
                 # 방어 2: 같은 id 에 두 번 답해도 다음 턴을 만들지 않는다.
                 return {"ok": True, "duplicate": True, "item": item, "next": None}
@@ -532,25 +757,74 @@ def create_app() -> FastAPI:
             store.save(items)
         return {"ok": True, "duplicate": False, "item": item, "next": nxt}
 
+    @app.post("/api/muse-chat/fail")
+    def fail(body: FailBody, principal: Principal = Depends(require_key)) -> dict[str, Any]:
+        """[검토 수정] 처리기가 답을 못 만들 때 항목을 '처리 실패'로 닫는다. 회의는 다음 턴으로 넘어가지 않는다."""
+        with store.lock:
+            items = store.load()
+            item = next((i for i in items if i["id"] == body.id), None)
+            if item is None:
+                raise HTTPException(404, "item not found")
+            check_item_scope(principal, item)
+            if item["status"] == "done":
+                return {"ok": True, "duplicate": True, "item": item}
+            item["status"] = "done"
+            item["failed"] = True
+            item["reply"] = "[처리 실패] " + body.reason
+            item["replied_at"] = now_iso()
+            store.save(items)
+        return {"ok": True, "duplicate": False, "item": item}
+
+    @app.post("/api/muse-chat/rewake")
+    def rewake(body: RewakeBody, _: Principal = Depends(require_session)) -> dict[str, Any]:
+        """[검토 수정] 재성님이 화면에서 직접 누르는 '다시 깨우기'. 그록봇·클로드 항목만, 항목당 10분에 한 번.
+
+        자동 재시도가 아니라 사람이 정하는 재발송이라 C-1213-01 과 맞는다.
+        """
+        with store.lock:
+            items = store.load()
+            item = next((i for i in items if i["id"] == body.id), None)
+            if item is None:
+                raise HTTPException(404, "item not found")
+            if item["status"] != "pending":
+                raise HTTPException(409, "item is not pending")
+            if item["source"] not in WAKERS:
+                raise HTTPException(422, "only grokbot/claude items can be re-woken (others poll)")
+            if not WAKERS[item["source"]][0]():
+                raise HTTPException(503, "wake is not configured for this source")
+            last = item.get("last_wake_at") or item["created_at"]
+            try:
+                elapsed = time.time() - datetime.fromisoformat(last).timestamp()
+            except ValueError:
+                elapsed = REWAKE_MIN_SECONDS
+            if elapsed < REWAKE_MIN_SECONDS:
+                retry = int(REWAKE_MIN_SECONDS - elapsed) + 1
+                raise HTTPException(429, "woken recently", headers={"Retry-After": str(retry)})
+            item["last_wake_at"] = now_iso()
+            item["wake_count"] = int(item.get("wake_count") or 1) + 1
+            store.save(items)
+        run_background(wake, dict(item))
+        return {"ok": True, "item": item}
+
     @app.get("/api/muse-chat/replies")
     def replies(
         source: Optional[str] = None,
         include_acked: bool = False,
         limit: int = Query(default=20, ge=1, le=100),
-        _: str = Depends(require_any),
+        principal: Principal = Depends(require_any),
     ) -> dict[str, Any]:
-        wanted = source_filter(source)
+        wanted = scoped(principal, source)
         with store.lock:
             items = [
                 i
                 for i in store.load()
-                if i["status"] == "done" and (include_acked or not i["acked"]) and (not wanted or i["source"] in wanted)
+                if i["status"] == "done" and (include_acked or not i["acked"]) and i["source"] in wanted
             ]
         items.sort(key=lambda i: i["replied_at"] or "")
         return {"count": len(items[-limit:]), "items": items[-limit:]}
 
     @app.post("/api/muse-chat/ack")
-    def ack(body: AckBody, _: str = Depends(require_any)) -> dict[str, Any]:
+    def ack(body: AckBody, principal: Principal = Depends(require_any)) -> dict[str, Any]:
         ids = set(body.ids or [])
         if body.id:
             ids.add(body.id)
@@ -560,7 +834,7 @@ def create_app() -> FastAPI:
         with store.lock:
             items = store.load()
             for item in items:
-                if item["id"] in ids and not item["acked"]:
+                if item["id"] in ids and not item["acked"] and item["source"] in principal.sources:
                     item["acked"] = True
                     acked += 1
             store.save(items)
@@ -570,20 +844,24 @@ def create_app() -> FastAPI:
     def chat_history(
         source: str = Query(...),
         limit: int = Query(default=50, ge=1, le=100),
-        _: str = Depends(require_any),
+        principal: Principal = Depends(require_any),
     ) -> dict[str, Any]:
         """개별 대화 탭용: 한 AI 와의 1:1 대화를 ack 여부와 상관없이 시간순으로 돌려준다."""
         if source not in HISTORY_SOURCES:
             raise HTTPException(422, f"unknown source: {source}")
+        if source not in principal.sources:
+            raise HTTPException(403, "source not allowed for this key")
         with store.lock:
             items = [i for i in store.load() if i["source"] == source and not i.get("meeting_id")]
         items.sort(key=lambda i: i["created_at"])
         return {"count": len(items[-limit:]), "items": items[-limit:]}
 
     @app.get("/api/agent-chat/feed")
-    def feed(limit: int = Query(default=100, ge=1, le=100), _: str = Depends(require_any)) -> dict[str, Any]:
+    def feed(limit: int = Query(default=100, ge=1, le=100), principal: Principal = Depends(require_any)) -> dict[str, Any]:
         with store.lock:
-            items = sorted(store.load(), key=lambda i: i["created_at"])
+            items = sorted(
+                (i for i in store.load() if i["source"] in principal.sources), key=lambda i: i["created_at"]
+            )
         return {"count": len(items[-limit:]), "items": items[-limit:]}
 
     return app

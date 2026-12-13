@@ -15,8 +15,26 @@ services:
         sync: false
       - key: ALLOWED_ORIGINS
         sync: false
-      - key: RELAY_SHARED_KEY
+      - key: RELAY_SHARED_KEY   # 이전 기간용. 세 처리기가 새 키로 바뀐 뒤 Render 에서 지운다
         sync: false
+      - key: MUSE_API_KEY
+        sync: false
+      - key: PICKLE_API_KEY
+        sync: false
+      - key: GROKBOT_API_KEY
+        sync: false
+      - key: CLAUDE_API_KEY
+        sync: false
+      - key: CLAUDE_TRIGGER_URL
+        sync: false
+      - key: CLAUDE_TRIGGER_TOKEN
+        sync: false
+      - key: CLAUDE_TRIGGER_EXTRA_HEADERS
+        sync: false
+      - key: TRUST_PROXY_HEADERS   # Render 프록시 뒤에서 실제 접속 IP 로 요청 수를 센다
+        value: "1"
+      - key: RETENTION_DAYS
+        value: "14"
       - key: SESSION_SECRET
         generateValue: true
       - key: RATE_LIMIT_PER_MIN
