@@ -23,7 +23,16 @@ from pydantic import BaseModel, Field
 
 SOURCES = ("web", "agent-room", "pickle")
 MAX_ITEMS = 100
-SESSION_TTL_SECONDS = 24 * 60 * 60
+# 로그인 유지 30일 (2026-12-13). 환경변수 SESSION_TTL_SECONDS 가 있으면 그 값을 쓴다.
+SESSION_TTL_DEFAULT_SECONDS = 30 * 24 * 60 * 60
+
+
+def session_ttl_seconds() -> int:
+    try:
+        value = int(_env("SESSION_TTL_SECONDS", str(SESSION_TTL_DEFAULT_SECONDS)))
+        return value if value > 0 else SESSION_TTL_DEFAULT_SECONDS
+    except ValueError:
+        return SESSION_TTL_DEFAULT_SECONDS
 
 
 # ---------------------------------------------------------------- settings
@@ -77,7 +86,7 @@ def issue_session_token(email: str, now: Optional[float] = None) -> tuple[str, i
     secret = _session_secret()
     if not secret:
         raise HTTPException(503, "session secret is not configured")
-    exp = int((now if now is not None else time.time()) + SESSION_TTL_SECONDS)
+    exp = int((now if now is not None else time.time()) + session_ttl_seconds())
     body = _b64e(json.dumps({"email": email.lower(), "exp": exp}, separators=(",", ":")).encode())
     sig = _b64e(hmac.new(secret, body.encode(), hashlib.sha256).digest())
     return f"{body}.{sig}", exp

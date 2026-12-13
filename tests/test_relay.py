@@ -81,7 +81,7 @@ def test_google_login_allowed_case_insensitive(client, monkeypatch):
     assert res.status_code == 200
     body = res.json()
     assert body["email"] == "owner@example.com"
-    assert abs(body["expires_at"] - (time.time() + 24 * 3600)) < 30
+    assert abs(body["expires_at"] - (time.time() + 30 * 24 * 3600)) < 30
     feed = client.get("/api/agent-chat/feed", headers={"Authorization": "Bearer " + body["token"]})
     assert feed.status_code == 200
 
@@ -108,9 +108,32 @@ def test_bad_session_returns_401(client, monkeypatch):
     assert client.get("/api/agent-chat/feed").status_code == 401
 
 
+def test_session_ttl_is_30_days(client, monkeypatch):
+    assert relay.SESSION_TTL_DEFAULT_SECONDS == 30 * 24 * 3600 == 2592000
+    monkeypatch.delenv("SESSION_TTL_SECONDS", raising=False)
+    headers = login(client, monkeypatch)
+    token, exp = relay.issue_session_token("owner@example.com")
+    assert abs(exp - (time.time() + 2592000)) < 5
+    # 29일 뒤에도 유효, 31일 뒤에는 만료
+    assert relay.verify_session_token(token, now=time.time() + 29 * 86400) == "owner@example.com"
+    assert relay.verify_session_token(token, now=time.time() + 31 * 86400) is None
+    assert headers
+
+
+def test_session_ttl_env_override(client, monkeypatch):
+    monkeypatch.setenv("SESSION_TTL_SECONDS", "3600")
+    _, exp = relay.issue_session_token("owner@example.com", now=1_000_000)
+    assert exp == 1_000_000 + 3600
+    monkeypatch.setenv("SESSION_TTL_SECONDS", "bogus")
+    _, exp = relay.issue_session_token("owner@example.com", now=1_000_000)
+    assert exp == 1_000_000 + 2592000
+
+
 def test_expired_session_rejected(client, monkeypatch):
-    token, _ = relay.issue_session_token("owner@example.com", now=time.time() - 25 * 3600)
+    token, _ = relay.issue_session_token("owner@example.com", now=time.time() - 31 * 86400)
     assert client.get("/api/agent-chat/feed", headers={"Authorization": "Bearer " + token}).status_code == 401
+    old_day, _ = relay.issue_session_token("owner@example.com", now=time.time() - 25 * 3600)
+    assert client.get("/api/agent-chat/feed", headers={"Authorization": "Bearer " + old_day}).status_code == 200
 
 
 def test_session_secret_derived_from_shared_key(client, monkeypatch):
