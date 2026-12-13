@@ -25,3 +25,11 @@ services:
         sync: false
       - key: GITHUB_TOKEN
         sync: false
+      - key: GITHUB_GIST_ID
+        sync: false
+      - key: GITHUB_GIST_TOKEN
+        sync: false
+      - key: GROKBOT_WEBHOOK_URL
+        sync: false
+      - key: GROKBOT_WEBHOOK_SECRET
+        sync: false

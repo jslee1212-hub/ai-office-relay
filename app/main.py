@@ -9,6 +9,7 @@ import base64
 import hashlib
 import hmac
 import json
+import logging
 import os
 import threading
 import time
@@ -21,7 +22,11 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
-SOURCES = ("web", "agent-room", "pickle")
+SOURCES = ("web", "agent-room", "pickle", "grokbot")
+HISTORY_SOURCES = ("web", "pickle", "grokbot", "agent-room")
+GIST_FILE = "ai_office_state.json"
+WEBHOOK_TIMEOUT_SECONDS = 5
+log = logging.getLogger("ai_office_relay")
 MAX_ITEMS = 100
 # 로그인 유지 30일 (2026-12-13). 환경변수 SESSION_TTL_SECONDS 가 있으면 그 값을 쓴다.
 SESSION_TTL_DEFAULT_SECONDS = 30 * 24 * 60 * 60
@@ -146,6 +151,9 @@ def verify_google_credential(credential: str) -> dict[str, Any]:
 class Store:
     def __init__(self) -> None:
         self.lock = threading.RLock()
+        self._snap_lock = threading.Lock()
+        self._snap_latest: Optional[tuple[tuple[str, str], str]] = None
+        self._snap_running = False
 
     # --- file io
     def load(self) -> list[dict[str, Any]]:
@@ -192,22 +200,44 @@ class Store:
     # --- optional private gist backup
     @staticmethod
     def _gist_cfg() -> Optional[tuple[str, str]]:
-        gist, token = _env("SNAPSHOT_GIST_ID"), _env("GITHUB_TOKEN")
+        # GITHUB_GIST_ID / GITHUB_GIST_TOKEN 을 우선 쓰고, 예전 이름(SNAPSHOT_GIST_ID / GITHUB_TOKEN)도 받는다.
+        gist = _env("GITHUB_GIST_ID") or _env("SNAPSHOT_GIST_ID")
+        token = _env("GITHUB_GIST_TOKEN") or _env("GITHUB_TOKEN")
         return (gist, token) if gist and token else None
 
     def _snapshot_async(self, items: list[dict[str, Any]]) -> None:
+        """muse-chat·agent-chat(자동 회의) 항목 전체를 비공개 Gist 에 올린다.
+
+        여러 번 저장이 몰려도 순서가 뒤바뀌지 않도록 한 번에 하나만 올리고,
+        올리는 동안 들어온 저장은 가장 최신 것 하나로 합쳐 이어서 올린다.
+        """
         cfg = self._gist_cfg()
         if not cfg:
             return
         payload = json.dumps(items, ensure_ascii=False)
-        threading.Thread(target=self._snapshot, args=(cfg, payload), daemon=True).start()
+        with self._snap_lock:
+            self._snap_latest = (cfg, payload)
+            if self._snap_running:
+                return
+            self._snap_running = True
+        run_background(self._snapshot_worker)
+
+    def _snapshot_worker(self) -> None:
+        while True:
+            with self._snap_lock:
+                job = self._snap_latest
+                self._snap_latest = None
+                if job is None:
+                    self._snap_running = False
+                    return
+            self._snapshot(*job)
 
     @staticmethod
     def _snapshot(cfg: tuple[str, str], payload: str) -> None:
         import urllib.request
 
         gist, token = cfg
-        body = json.dumps({"files": {"ai_office_state.json": {"content": payload}}}).encode()
+        body = json.dumps({"files": {GIST_FILE: {"content": payload}}}).encode()
         req = urllib.request.Request(
             f"https://api.github.com/gists/{gist}",
             data=body,
@@ -216,8 +246,8 @@ class Store:
         )
         try:
             urllib.request.urlopen(req, timeout=10).read()  # noqa: S310
-        except Exception:
-            pass  # 백업 실패는 서비스에 영향을 주지 않는다
+        except Exception as exc:  # 백업 실패는 서비스에 영향을 주지 않는다
+            log.warning("gist backup failed: %s", type(exc).__name__)
 
     def _restore_snapshot(self) -> list[dict[str, Any]]:
         cfg = self._gist_cfg()
@@ -232,11 +262,58 @@ class Store:
         )
         try:
             data = json.loads(urllib.request.urlopen(req, timeout=10).read().decode())  # noqa: S310
-            content = data["files"]["ai_office_state.json"]["content"]
+            content = data["files"][GIST_FILE]["content"]
             items = json.loads(content)
             return items if isinstance(items, list) else []
         except Exception:
             return []
+
+
+def run_background(fn: Any, *args: Any) -> None:
+    """백그라운드 실행. pytest 에서는 monkeypatch 로 바로 실행하게 바꾼다."""
+    threading.Thread(target=fn, args=args, daemon=True).start()
+
+
+def gist_backup_enabled() -> bool:
+    return Store._gist_cfg() is not None
+
+
+def grokbot_webhook_enabled() -> bool:
+    return bool(_env("GROKBOT_WEBHOOK_URL") and _env("GROKBOT_WEBHOOK_SECRET"))
+
+
+def sign_webhook(secret: str, body: bytes, timestamp: Optional[str] = None) -> str:
+    """Stripe 방식 서명 헤더 값: t=<unix>,v1=<hex hmac-sha256("t." + body)>."""
+    t = timestamp or str(int(time.time()))
+    sig = hmac.new(secret.encode("utf-8"), f"{t}.".encode("utf-8") + body, hashlib.sha256).hexdigest()
+    return f"t={t},v1={sig}"
+
+
+def post_grokbot_webhook(item: dict[str, Any]) -> bool:
+    """그록봇 웹훅을 딱 한 번만 보낸다(C-1213-01: 재시도 없음). 실패하면 로그만 남긴다."""
+    url, secret = _env("GROKBOT_WEBHOOK_URL"), _env("GROKBOT_WEBHOOK_SECRET")
+    if not (url and secret):
+        return False
+    import urllib.request
+
+    body = json.dumps(
+        {"event": "grokbot_pending", "id": item["id"], "source": "grokbot", "created_at": item["created_at"]},
+        separators=(",", ":"),
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=body,
+        method="POST",
+        headers={"Content-Type": "application/json", "X-AI-Office-Signature": sign_webhook(secret, body)},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=WEBHOOK_TIMEOUT_SECONDS) as resp:  # noqa: S310
+            resp.read()
+        log.info("grokbot webhook sent for %s", item["id"])
+        return True
+    except Exception as exc:
+        log.warning("grokbot webhook failed for %s (no retry): %s", item["id"], type(exc).__name__)
+        return False
 
 
 def new_item(message: str, source: str, **meeting: Any) -> dict[str, Any]:
@@ -270,8 +347,10 @@ class GoogleAuthBody(BaseModel):
 
 class SendBody(BaseModel):
     message: str = Field(min_length=1, max_length=8000)
-    source: Literal["web", "agent-room", "pickle"] = "web"
+    source: Literal["web", "agent-room", "pickle", "grokbot"] = "web"
     meeting_turns: int = Field(default=1, ge=1, le=10)
+    # 어느 화면에서 보냈는지(directive=비서실 지시, chat=개별 대화). 없으면 예전과 같다.
+    channel: Optional[Literal["directive", "chat"]] = None
 
 
 class ReplyBody(BaseModel):
@@ -352,8 +431,11 @@ def create_app() -> FastAPI:
 
     # --- routes
     @app.get("/health")
-    def health() -> dict[str, bool]:
-        return {"ok": True}
+    def health(verbose: bool = False) -> dict[str, bool]:
+        if not verbose:
+            return {"ok": True}
+        # 비밀값은 내보내지 않고 켜져 있는지만 알려 준다.
+        return {"ok": True, "gist_backup": gist_backup_enabled(), "grokbot_webhook": grokbot_webhook_enabled()}
 
     @app.post("/api/auth/google")
     def auth_google(body: GoogleAuthBody) -> dict[str, Any]:
@@ -370,6 +452,7 @@ def create_app() -> FastAPI:
         token, exp = issue_session_token(email)
         return {"token": token, "email": email, "name": claims.get("name"), "expires_at": exp}
 
+    @app.post("/api/muse-chat")
     @app.post("/api/muse-chat/send")
     def send(body: SendBody, _: str = Depends(require_any)) -> dict[str, Any]:
         with store.lock:
@@ -386,8 +469,12 @@ def create_app() -> FastAPI:
                 )
             else:
                 item = new_item(body.message, body.source)
+            if body.channel:
+                item["channel"] = body.channel
             items.append(item)
             store.save(items)
+        if item["source"] == "grokbot" and grokbot_webhook_enabled():
+            run_background(post_grokbot_webhook, dict(item))
         return {"ok": True, "item": item}
 
     @app.get("/api/muse-chat/signal")
@@ -478,6 +565,20 @@ def create_app() -> FastAPI:
                     acked += 1
             store.save(items)
         return {"ok": True, "acked": acked}
+
+    @app.get("/api/chat/history")
+    def chat_history(
+        source: str = Query(...),
+        limit: int = Query(default=50, ge=1, le=100),
+        _: str = Depends(require_any),
+    ) -> dict[str, Any]:
+        """개별 대화 탭용: 한 AI 와의 1:1 대화를 ack 여부와 상관없이 시간순으로 돌려준다."""
+        if source not in HISTORY_SOURCES:
+            raise HTTPException(422, f"unknown source: {source}")
+        with store.lock:
+            items = [i for i in store.load() if i["source"] == source and not i.get("meeting_id")]
+        items.sort(key=lambda i: i["created_at"])
+        return {"count": len(items[-limit:]), "items": items[-limit:]}
 
     @app.get("/api/agent-chat/feed")
     def feed(limit: int = Query(default=100, ge=1, le=100), _: str = Depends(require_any)) -> dict[str, Any]:

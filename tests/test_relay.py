@@ -24,7 +24,8 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setenv("ALLOWED_EMAILS", "Owner@Example.com, family@example.com")
     monkeypatch.setenv("ALLOWED_ORIGINS", "https://me.github.io")
     monkeypatch.setenv("RATE_LIMIT_PER_MIN", "1000")
-    for name in ("SNAPSHOT_GIST_ID", "GITHUB_TOKEN"):
+    for name in ("SNAPSHOT_GIST_ID", "GITHUB_TOKEN", "GITHUB_GIST_ID", "GITHUB_GIST_TOKEN",
+                 "GROKBOT_WEBHOOK_URL", "GROKBOT_WEBHOOK_SECRET"):
         monkeypatch.delenv(name, raising=False)
     return tmp_path
 
@@ -448,3 +449,196 @@ def test_muse_relay_cli_against_live_server(live_server, capsys):
         assert json.loads(capsys.readouterr().out)["count"] == 1
     finally:
         del os.environ["RELAY_URL"], os.environ["RELAY_SHARED_KEY"]
+
+
+# ------------------------------------------------------------------ grokbot source + webhook
+import hashlib  # noqa: E402
+import hmac  # noqa: E402
+
+
+class _FakeResp:
+    def __init__(self, body=b"{}"):
+        self._body = body
+
+    def read(self):
+        return self._body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+@pytest.fixture()
+def sync_bg(monkeypatch):
+    monkeypatch.setattr(relay, "run_background", lambda fn, *args: fn(*args))
+
+
+def _capture_urlopen(monkeypatch, fail=False):
+    calls = []
+
+    def _urlopen(req, timeout=None):
+        calls.append({"url": req.full_url, "data": req.data, "headers": dict(req.header_items()),
+                      "method": req.get_method(), "timeout": timeout})
+        if fail:
+            raise OSError("boom")
+        return _FakeResp()
+
+    import urllib.request
+    monkeypatch.setattr(urllib.request, "urlopen", _urlopen)
+    return calls
+
+
+def test_grokbot_source_created_without_webhook(client, sync_bg, monkeypatch):
+    calls = _capture_urlopen(monkeypatch)
+    res = client.post("/api/muse-chat/send", json={"message": "안녕 그록봇", "source": "grokbot"}, headers=KEYH)
+    assert res.status_code == 200
+    assert res.json()["item"]["source"] == "grokbot"
+    assert calls == []  # 웹훅 환경변수가 없으면 보내지 않는다
+    pend = client.get("/api/muse-chat/pending?source=grokbot", headers=KEYH).json()
+    assert pend["count"] == 1
+    # 기존 피클/뮤즈 대기열에는 섞이지 않는다
+    assert client.get("/api/muse-chat/pending?source=pickle", headers=KEYH).json()["count"] == 0
+    assert client.get("/api/muse-chat/pending?source=web,agent-room", headers=KEYH).json()["count"] == 0
+
+
+def test_grokbot_webhook_signed_and_sent_exactly_once(client, sync_bg, monkeypatch):
+    secret = "whsec-unit-test"
+    monkeypatch.setenv("GROKBOT_WEBHOOK_URL", "https://hooks.example.test/grokbot")
+    monkeypatch.setenv("GROKBOT_WEBHOOK_SECRET", secret)
+    calls = _capture_urlopen(monkeypatch)
+    res = client.post("/api/muse-chat", json={"message": "질문", "source": "grokbot"}, headers=KEYH)
+    assert res.status_code == 200
+    item = res.json()["item"]
+    assert len(calls) == 1
+    call = calls[0]
+    assert call["url"] == "https://hooks.example.test/grokbot"
+    assert call["method"] == "POST"
+    assert call["timeout"] == 5
+    headers = {k.lower(): v for k, v in call["headers"].items()}
+    assert headers["content-type"] == "application/json"
+    sig_header = headers["x-ai-office-signature"]
+    parts = dict(p.split("=", 1) for p in sig_header.split(","))
+    assert set(parts) == {"t", "v1"} and parts["t"].isdigit()
+    expected = hmac.new(secret.encode(), f"{parts['t']}.".encode() + call["data"], hashlib.sha256).hexdigest()
+    assert parts["v1"] == expected
+    payload = json.loads(call["data"])
+    assert payload == {"event": "grokbot_pending", "id": item["id"], "source": "grokbot",
+                       "created_at": item["created_at"]}
+    # 다른 source 는 웹훅을 부르지 않는다
+    client.post("/api/muse-chat/send", json={"message": "x", "source": "pickle"}, headers=KEYH)
+    client.post("/api/muse-chat/send", json={"message": "x", "source": "web"}, headers=KEYH)
+    assert len(calls) == 1
+
+
+def test_grokbot_webhook_failure_no_retry_and_still_200(client, sync_bg, monkeypatch):
+    monkeypatch.setenv("GROKBOT_WEBHOOK_URL", "https://hooks.example.test/grokbot")
+    monkeypatch.setenv("GROKBOT_WEBHOOK_SECRET", "s")
+    calls = _capture_urlopen(monkeypatch, fail=True)
+    res = client.post("/api/muse-chat/send", json={"message": "질문", "source": "grokbot"}, headers=KEYH)
+    assert res.status_code == 200 and res.json()["ok"] is True
+    assert len(calls) == 1  # 실패해도 다시 보내지 않는다
+    assert client.get("/api/muse-chat/pending?source=grokbot", headers=KEYH).json()["count"] == 1
+
+
+def test_sign_webhook_format():
+    out = relay.sign_webhook("k", b'{"a":1}', timestamp="1700000000")
+    exp = hmac.new(b"k", b'1700000000.{"a":1}', hashlib.sha256).hexdigest()
+    assert out == f"t=1700000000,v1={exp}"
+
+
+# ------------------------------------------------------------------ chat history
+def test_chat_history_keeps_acked_and_orders(client, monkeypatch):
+    ids = []
+    for n in range(3):
+        r = client.post("/api/muse-chat/send", json={"message": f"q{n}", "source": "grokbot", "channel": "chat"},
+                        headers=KEYH)
+        ids.append(r.json()["item"]["id"])
+        time.sleep(0.002)
+    client.post("/api/muse-chat/send", json={"message": "다른 AI", "source": "pickle"}, headers=KEYH)
+    client.post("/api/muse-chat/send", json={"message": "회의", "meeting_turns": 4}, headers=KEYH)
+    client.post("/api/muse-chat/reply", json={"id": ids[0], "reply": "a0"}, headers=KEYH)
+    client.post("/api/muse-chat/ack", json={"id": ids[0]}, headers=KEYH)
+    hdr = login(client, monkeypatch)
+    hist = client.get("/api/chat/history?source=grokbot&limit=50", headers=hdr).json()
+    assert [i["id"] for i in hist["items"]] == ids
+    first = hist["items"][0]
+    assert first["status"] == "done" and first["acked"] is True and first["reply"] == "a0"
+    assert first["channel"] == "chat"
+    assert hist["items"][1]["status"] == "pending"
+    # X-API-Key 도 허용, limit 은 최근 것만
+    lim = client.get("/api/chat/history?source=grokbot&limit=2", headers=KEYH).json()
+    assert [i["id"] for i in lim["items"]] == ids[1:]
+    assert client.get("/api/chat/history?source=pickle", headers=KEYH).json()["count"] == 1
+    web = client.get("/api/chat/history?source=agent-room", headers=KEYH).json()
+    assert web["count"] == 0  # 자동 회의 항목은 개별 대화에 섞지 않는다
+
+
+def test_chat_history_auth_and_validation(client):
+    assert client.get("/api/chat/history?source=grokbot").status_code == 401
+    assert client.get("/api/chat/history?source=nope", headers=KEYH).status_code == 422
+
+
+def test_health_verbose_flags_only(client, monkeypatch):
+    assert client.get("/health").json() == {"ok": True}
+    monkeypatch.setenv("GITHUB_GIST_ID", "gid123")
+    monkeypatch.setenv("GITHUB_GIST_TOKEN", "tok-secret-value")
+    body = client.get("/health?verbose=1").json()
+    assert body == {"ok": True, "gist_backup": True, "grokbot_webhook": False}
+    assert "tok-secret-value" not in json.dumps(body) and "gid123" not in json.dumps(body)
+
+
+# ------------------------------------------------------------------ gist backup / restore
+def test_gist_backup_contains_all_items_and_restore(env, sync_bg, monkeypatch):
+    monkeypatch.setenv("GITHUB_GIST_ID", "gist-abc")
+    monkeypatch.setenv("GITHUB_GIST_TOKEN", "tok")
+    gist_store = {}
+
+    def _urlopen(req, timeout=None):
+        assert req.full_url == "https://api.github.com/gists/gist-abc"
+        assert req.get_header("Authorization") == "Bearer tok"
+        if req.get_method() == "PATCH":
+            gist_store.update(json.loads(req.data)["files"])
+            return _FakeResp()
+        return _FakeResp(json.dumps({"files": gist_store}).encode())
+
+    import urllib.request
+    monkeypatch.setattr(urllib.request, "urlopen", _urlopen)
+    c = TestClient(relay.create_app())
+    c.post("/api/muse-chat/send", json={"message": "그록봇 질문", "source": "grokbot"}, headers=KEYH)
+    c.post("/api/muse-chat/send", json={"message": "피클 질문", "source": "pickle"}, headers=KEYH)
+    c.post("/api/muse-chat/send", json={"message": "회의 주제", "meeting_turns": 4}, headers=KEYH)
+    backed = json.loads(gist_store["ai_office_state.json"]["content"])
+    assert {i["source"] for i in backed} == {"grokbot", "pickle", "agent-room"}
+    assert any(i.get("meeting_id") for i in backed)
+
+    # 서버가 재시작되어 상태 파일이 사라지면 Gist 에서 되살린다
+    os.remove(env / "state.json")
+    c2 = TestClient(relay.create_app())
+    feed = c2.get("/api/agent-chat/feed", headers=KEYH).json()
+    assert feed["count"] == 3
+    assert c2.get("/api/chat/history?source=grokbot", headers=KEYH).json()["count"] == 1
+
+
+def test_gist_legacy_env_names_still_work(env, monkeypatch):
+    monkeypatch.setenv("SNAPSHOT_GIST_ID", "g")
+    monkeypatch.setenv("GITHUB_TOKEN", "t")
+    assert relay.gist_backup_enabled() is True
+
+
+def test_gist_snapshot_coalesces_in_order(env, monkeypatch):
+    sent = []
+    monkeypatch.setattr(relay.Store, "_snapshot", staticmethod(lambda cfg, payload: sent.append(payload)))
+    monkeypatch.setenv("GITHUB_GIST_ID", "g")
+    monkeypatch.setenv("GITHUB_GIST_TOKEN", "t")
+    queued = []
+    monkeypatch.setattr(relay, "run_background", lambda fn, *a: queued.append((fn, a)))
+    st = relay.Store()
+    st._snapshot_async([{"n": 1}])
+    st._snapshot_async([{"n": 2}])
+    st._snapshot_async([{"n": 3}])
+    assert len(queued) == 1  # 워커는 하나만
+    fn, a = queued[0]
+    fn(*a)
+    assert sent == [json.dumps([{"n": 3}])]  # 최신 상태만 올린다
