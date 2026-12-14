@@ -59,5 +59,17 @@
     "app_url": "https://gemini.google.com/",
     "chat": true,
     "meeting": true
+  },
+  {
+    "id": "agy",
+    "name": "안티그래비티",
+    "short": "AGY",
+    "emoji": "🛸",
+    "wake": "poll",
+    "poll_sec": 60,
+    "stall_sec": 600,
+    "app_url": null,
+    "chat": true,
+    "meeting": true
   }
 ]

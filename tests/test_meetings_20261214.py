@@ -85,7 +85,7 @@ def test_agents_endpoint_lists_registry_without_secrets(client, owner, woken):
     assert res.status_code == 200
     body = res.json()
     ids = [a["id"] for a in body["agents"]]
-    assert ids == ["web", "pickle", "grokbot", "claude", "gemini"]
+    assert ids == ["web", "pickle", "grokbot", "claude", "gemini", "agy"]
     by = {a["id"]: a for a in body["agents"]}
     assert by["web"]["short"] == "뮤즈" and by["claude"]["app_url"] == "https://claude.ai/"
     assert by["grokbot"]["configured"] is True and by["grokbot"]["session_only"] is True

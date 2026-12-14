@@ -602,7 +602,7 @@ def test_health_verbose_flags_only(client, monkeypatch):
     body = client.get("/health?verbose=1").json()
     assert body == {"ok": True, "gist_backup": True, "gist_backup_blocked": False, "grokbot_webhook": False,
                     "claude_trigger": False, "meetings_backup_blocked": False, "agents_file_ok": True,
-                    "agents": {"web": True, "pickle": True, "grokbot": False, "claude": False, "gemini": False}}  # [2단계] 명부 상태
+                    "agents": {"web": True, "pickle": True, "grokbot": False, "claude": False, "gemini": False, "agy": False}}  # [2단계] 명부 상태
     assert "tok-secret-value" not in json.dumps(body) and "gid123" not in json.dumps(body)
 
 
