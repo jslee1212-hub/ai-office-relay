@@ -76,11 +76,17 @@ def validate_agents(data: Any) -> list[dict[str, Any]]:
         agent.setdefault("emoji", "🤖")
         agent.setdefault("wake", "poll")
         agent.setdefault("enabled", True)
+        if agent.get("id") in _disabled_by_env():  # Render 환경변수 AGENTS_DISABLED="gemini,..." 로 끈다
+            agent["enabled"] = False
         agent.setdefault("chat", True)
         agent.setdefault("meeting", True)
         agent["extra_sources"] = [x for x in agent.get("extra_sources") or [] if x == "agent-room"]
         out.append(agent)
     return out
+
+
+def _disabled_by_env() -> set[str]:
+    return {x.strip() for x in os.environ.get("AGENTS_DISABLED", "").split(",") if x.strip()}
 
 
 def load_agents() -> list[dict[str, Any]]:

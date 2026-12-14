@@ -314,3 +314,15 @@ def test_search_can_be_turned_off(monkeypatch, env, keyed):
     relay.gemini_generate("gemini", "s", [])
     assert "tools" not in seen[0]
     assert seen[0]["systemInstruction"]["parts"][0]["text"] == "s"
+
+
+def test_agents_disabled_env_hides_agent(monkeypatch):
+    import importlib
+    monkeypatch.setenv("AGENTS_DISABLED", "gemini, x")
+    mod = importlib.reload(relay)
+    try:
+        assert mod.agent_enabled("gemini") is False
+        assert mod.agent_enabled("grokbot") is True
+    finally:
+        monkeypatch.delenv("AGENTS_DISABLED")
+        importlib.reload(relay)
