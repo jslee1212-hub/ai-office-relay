@@ -1,0 +1,11 @@
+[
+  {"id": "web", "name": "메타 뮤즈", "short": "뮤즈", "emoji": "🔮", "wake": "poll", "poll_sec": 60,
+   "key_name": "muse", "key_env": "MUSE_API_KEY", "extra_sources": ["agent-room"],
+   "app_url": "https://muse.ai/", "chat": true, "meeting": true},
+  {"id": "pickle", "name": "피클 AI", "short": "피클", "emoji": "🥒", "wake": "poll", "poll_sec": 300,
+   "app_url": null, "chat": true, "meeting": true},
+  {"id": "grokbot", "name": "그록봇", "short": "그록봇", "emoji": "🤖", "wake": "webhook", "session_only": true,
+   "app_url": null, "chat": true, "meeting": true},
+  {"id": "claude", "name": "클로드", "short": "클로드", "emoji": "✳️", "wake": "trigger", "session_only": true,
+   "app_url": "https://claude.ai/", "chat": true, "meeting": true}
+]

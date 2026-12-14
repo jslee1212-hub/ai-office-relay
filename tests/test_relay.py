@@ -180,14 +180,14 @@ def test_send_single_and_item_fields(client, monkeypatch):
     assert client.post("/api/muse-chat/send", json={"message": "x"}).status_code == 401
 
 
-@pytest.mark.parametrize("turns", [0, -1, 11, 100])
+@pytest.mark.parametrize("turns", [0, -1, 31, 100])  # [2단계] 상한 10 → 30
 def test_meeting_turns_out_of_range_422(client, turns):
     res = client.post("/api/muse-chat/send", json={"message": "x", "meeting_turns": turns}, headers=KEYH)
     assert res.status_code == 422
     assert client.get("/api/muse-chat/pending", headers=KEYH).json()["count"] == 0
 
 
-@pytest.mark.parametrize("turns", [1, 2, 10])
+@pytest.mark.parametrize("turns", [1, 2, 10, 30])
 def test_meeting_turns_boundaries_ok(client, turns):
     assert client.post("/api/muse-chat/send", json={"message": "x", "meeting_turns": turns}, headers=KEYH).status_code == 200
 
@@ -601,7 +601,8 @@ def test_health_verbose_flags_only(client, monkeypatch):
     monkeypatch.setenv("GITHUB_GIST_TOKEN", "tok-secret-value")
     body = client.get("/health?verbose=1").json()
     assert body == {"ok": True, "gist_backup": True, "gist_backup_blocked": False, "grokbot_webhook": False,
-                    "claude_trigger": False}
+                    "claude_trigger": False, "meetings_backup_blocked": False, "agents_file_ok": True,
+                    "agents": {"web": True, "pickle": True, "grokbot": False, "claude": False}}  # [2단계] 명부 상태
     assert "tok-secret-value" not in json.dumps(body) and "gid123" not in json.dumps(body)
 
 
