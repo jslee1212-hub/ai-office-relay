@@ -254,6 +254,37 @@ def test_search_rejected_400_retries_once_without_tools(monkeypatch, env, keyed)
     assert len(seen) == 2 and "tools" not in seen[1]
 
 
+def test_search_quota_429_falls_back_and_pauses_search(monkeypatch, env, keyed):
+    import io
+    import urllib.error
+    import urllib.request
+    seen = []
+
+    def fake_urlopen(req, timeout=0):
+        body = json.loads(req.data)
+        seen.append(body)
+        if "tools" in body:
+            raise urllib.error.HTTPError(req.full_url, 429, "Too Many Requests", {}, io.BytesIO(
+                b'{"error":{"message":"Quota exceeded for grounding requests key=AIzaSECRET"}}'))
+        return _Resp({"candidates": [{"content": {"parts": [{"text": "ok"}]}}]})
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    relay._SEARCH_PAUSED_UNTIL.clear()
+    assert relay.gemini_generate("gemini", "s", []) == "ok"
+    assert len(seen) == 2 and "tools" not in seen[1]
+    assert relay.gemini_generate("gemini", "s", []) == "ok"  # 한 시간 동안은 검색 없이 바로
+    assert len(seen) == 3 and "tools" not in seen[2]
+    relay._SEARCH_PAUSED_UNTIL.clear()
+
+
+def test_http_error_reason_hides_keys():
+    import io
+    import urllib.error
+    exc = urllib.error.HTTPError("u", 429, "x", {}, io.BytesIO(b'{"error":{"message":"bad key=AIzaABC123 and AQ.xyz"}}'))
+    out = relay.http_error_reason(exc)
+    assert "AIza" not in out and "AQ.xyz" not in out and "[가림]" in out
+
+
 def test_other_http_errors_do_not_retry(monkeypatch, env, keyed):
     import io
     import urllib.error
@@ -262,7 +293,7 @@ def test_other_http_errors_do_not_retry(monkeypatch, env, keyed):
 
     def fake_urlopen(req, timeout=0):
         calls.append(1)
-        raise urllib.error.HTTPError(req.full_url, 429, "Too Many Requests", {}, io.BytesIO(b"{}"))
+        raise urllib.error.HTTPError(req.full_url, 500, "Server Error", {}, io.BytesIO(b"{}"))
 
     monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
     with pytest.raises(urllib.error.HTTPError):

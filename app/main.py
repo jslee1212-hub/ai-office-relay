@@ -1016,6 +1016,24 @@ def attachment_parts_for_api(item: dict[str, Any]) -> list[dict[str, Any]]:
     return parts
 
 
+_SEARCH_PAUSED_UNTIL: dict[str, float] = {}
+API_SEARCH_PAUSE_SECONDS = 3600
+
+
+def http_error_reason(exc: Any) -> str:
+    """API 오류 본문에서 사람이 읽을 이유 한 줄(최대 300자). 키 같은 값은 지운다."""
+    try:
+        raw = exc.read()[:4000].decode("utf-8", "replace")
+    except Exception:  # noqa: BLE001
+        return ""
+    try:
+        msg = str((json.loads(raw).get("error") or {}).get("message") or raw)
+    except Exception:  # noqa: BLE001
+        msg = raw
+    msg = re.sub(r"(key=|AI" r"za|AQ\.)[A-Za-z0-9._-]+", "[가림]", msg)  # 키 앞머리(소스 검사에 걸리지 않게 나눠 씀)
+    return " ".join(msg.split())[:300]
+
+
 def gemini_generate(source: str, system: str, contents: list[dict[str, Any]]) -> str:
     """제미나이 generateContent 를 한 번 부른다(재시도 없음). 답 글을 돌려주고, 못 받으면 예외."""
     import urllib.request
@@ -1041,14 +1059,18 @@ def gemini_generate(source: str, system: str, contents: list[dict[str, Any]]) ->
         with urllib.request.urlopen(req, timeout=API_TIMEOUT_SECONDS) as resp:  # noqa: S310
             return json.loads(resp.read().decode("utf-8"))
 
-    search = api_search_on(source)
+    search = api_search_on(source) and time.time() >= _SEARCH_PAUSED_UNTIL.get(source, 0.0)
     try:
         data = post(search)
     except urllib.error.HTTPError as exc:
-        # 모델이 검색 도구를 못 쓰면 400 으로 거절된다(처리 전 거절이라 이중 과금 아님) → 검색 없이 한 번만 다시.
-        if not (search and exc.code == 400):
+        reason = http_error_reason(exc)
+        log.warning("api agent %s: HTTP %s (search=%s): %s", source, exc.code, search, reason)
+        # 검색 도구를 못 쓰는 모델(400)이거나 검색 한도가 찬 경우(429) → 검색 없이 한 번만 다시.
+        # 거절된 요청은 처리 전 거절이라 이중 과금이 아니다. 429 면 한 시간 동안 검색을 쉰다.
+        if not (search and exc.code in (400, 429)):
             raise
-        log.warning("api agent %s: search tool rejected (400), retrying once without search", source)
+        if exc.code == 429:
+            _SEARCH_PAUSED_UNTIL[source] = time.time() + API_SEARCH_PAUSE_SECONDS
         data = post(False)
     texts: list[str] = []
     sources: list[str] = []
