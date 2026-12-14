@@ -3,3 +3,4 @@ uvicorn[standard]>=0.29
 google-auth>=2.29
 requests>=2.31
 python-multipart>=0.0.9
+psycopg[binary]>=3.1

@@ -23,6 +23,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
+from app import ledger as ledger_mod
+
 # ---------------------------------------------------------------- 비서 명부 (2026-12-14, 2단계)
 # 비서 이름·깨우는 방식은 저장소의 agents.json 한 곳에서 읽는다(비밀값 없음). 키·주소는 이름 규칙으로 환경변수에서 찾는다:
 #   <ID>_API_KEY(처리기 키, key_env 로 바꿀 수 있음), <ID>_WEBHOOK_URL/_SECRET(webhook), <ID>_TRIGGER_URL/_TOKEN(trigger)
@@ -1364,6 +1366,7 @@ class MeetingCreateBody(BaseModel):
     summarizer: Optional[str] = Field(default=None, max_length=40)
     max_turns: int = Field(default=MEETING_DEFAULT_TURNS, ge=2, le=60)
     attachment_ids: Optional[list[str]] = Field(default=None, max_length=MAX_ATTACHMENTS_PER_MESSAGE)
+    task_id: Optional[str] = Field(default=None, max_length=40)  # [3단계] 업무 대장 번호와 묶기
 
 
 class MeetingExtendBody(BaseModel):
@@ -1376,8 +1379,28 @@ class MeetingSayBody(BaseModel):
 
 class ChiefSendBody(BaseModel):
     to: str = Field(min_length=1, max_length=40)
+    task_id: Optional[str] = Field(default=None, max_length=40)
     message: str = Field(default="", max_length=8000)
     attachment_ids: Optional[list[str]] = Field(default=None, max_length=MAX_ATTACHMENTS_PER_MESSAGE)
+
+
+class LedgerCreateBody(BaseModel):
+    title: str = Field(min_length=1, max_length=200)
+    request: str = Field(default="", max_length=4000)
+    owner: Optional[str] = Field(default=None, max_length=40)
+    due: Optional[str] = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
+    approval: Optional[str] = Field(default=None, max_length=300)
+
+
+class LedgerUpdateBody(BaseModel):
+    status: Optional[Literal["todo", "doing", "checking", "done", "failed", "held"]] = None
+    title: Optional[str] = Field(default=None, min_length=1, max_length=200)
+    owner: Optional[str] = Field(default=None, max_length=40)
+    due: Optional[str] = Field(default=None, pattern=r"^(\d{4}-\d{2}-\d{2})?$")
+    approval: Optional[str] = Field(default=None, max_length=300)
+    evidence: Optional[str] = Field(default=None, max_length=2000)
+    link_item_id: Optional[str] = Field(default=None, max_length=64)
+    link_meeting_id: Optional[str] = Field(default=None, max_length=64)
 
 
 class ChiefAckBody(BaseModel):
@@ -1389,6 +1412,8 @@ class ChiefAckBody(BaseModel):
 def create_app() -> FastAPI:
     app = FastAPI(title="AI Office Relay", docs_url=None, redoc_url=None)
     store = Store()
+    # [3단계] 업무 대장(원본 DB). 시험·로컬은 파일.
+    ledger = ledger_mod.make_ledger(os.path.join(data_dir(), "ai_office_ledger.json"))
     # [2단계] 회의 기록은 따로 저장(항목이 정리돼도 회의록·결론 카드는 남는다). 같은 잠금을 쓴다.
     mstore = Store(
         path_fn=meetings_file_path, gist_file=MEETING_GIST_FILE, prune_fn=prune_meetings, missing_ok=True, lock=store.lock
@@ -2160,7 +2185,11 @@ def create_app() -> FastAPI:
 
     @app.post("/api/meetings")
     def create_meeting(body: MeetingCreateBody, _: Principal = Depends(require_session)) -> dict[str, Any]:
-        return open_meeting(body, "jason")
+        task = ledger_task_or_404(body.task_id) if body.task_id else None
+        out = open_meeting(body, "jason")
+        if task is not None:
+            link_task(task, "jason", meeting_id=out["meeting"]["id"])
+        return out
 
     def open_meeting(body: MeetingCreateBody, opener: str) -> dict[str, Any]:
         parts = list(dict.fromkeys(body.participants))
@@ -2337,8 +2366,12 @@ def create_app() -> FastAPI:
     # 외부 발송(메일·게시 등)은 여기서 하지 않는다. 배정 글에는 '제이슨 승인 아님' 표시가 붙는다.
     @app.post("/api/muse-chat/chief/meetings")
     def chief_open_meeting(body: MeetingCreateBody, _: Principal = Depends(require_chief)) -> dict[str, Any]:
+        task = ledger_task_or_404(body.task_id) if body.task_id else None
         chief_rate("meeting", CHIEF_MEETINGS_PER_HOUR)
-        return open_meeting(body, "chief")
+        out = open_meeting(body, "chief")
+        if task is not None:
+            link_task(task, "chief", meeting_id=out["meeting"]["id"])
+        return out
 
     @app.get("/api/muse-chat/chief/meetings")
     def chief_list_meetings(limit: int = Query(default=10, ge=1, le=50), _: Principal = Depends(require_chief)) -> dict[str, Any]:
@@ -2369,6 +2402,7 @@ def create_app() -> FastAPI:
         attachments = resolve_attachments(body.attachment_ids)
         if not body.message.strip() and not attachments:
             raise HTTPException(400, "message or attachment required")
+        task = ledger_task_or_404(body.task_id) if body.task_id else None
         with store.lock:
             items = store.load()
             daily = chief_daily_limit(body.to)
@@ -2383,6 +2417,8 @@ def create_app() -> FastAPI:
             item["by"] = "chief"
             item["channel"] = "chief"
             item["chief_acked"] = False
+            if task is not None:
+                item["task_id"] = task["id"]
             if attachments:
                 item["attachments"] = attachments
             if item["source"] in WAKERS:
@@ -2390,6 +2426,8 @@ def create_app() -> FastAPI:
                 item["wake_count"] = 1
             items.append(item)
             store.save(items)
+        if task is not None:
+            link_task(task, "chief", item_id=item["id"], owner=body.to)
         if item["source"] in WAKERS and WAKERS[item["source"]][0]():
             run_background(wake, dict(item))
         return {"ok": True, "item": item}
@@ -2441,6 +2479,143 @@ def create_app() -> FastAPI:
             mstore.save(meetings)
             store.save(items)
         return {"ok": True, "acked": acked}
+
+    # --- [3단계 2026-12-14] 업무 대장(제이슨 결정 A3: 원본은 DB, 사랑방 현황판에는 요약만 — 반영은 그록봇)
+    def who(principal: Principal) -> str:
+        return "jason" if principal.is_session else "chief"
+
+    def ledger_call(fn: Any) -> Any:
+        try:
+            return fn()
+        except HTTPException:
+            raise
+        except Exception as exc:  # DB 가 잠깐 안 될 때: 상태를 지어내지 않고 503
+            log.warning("ledger failed: %s", type(exc).__name__)
+            raise HTTPException(503, "ledger unavailable")
+
+    def ledger_task_or_404(task_id: str) -> dict[str, Any]:
+        task = ledger_call(lambda: ledger.get(task_id))
+        if task is None:
+            raise HTTPException(404, "task not found")
+        return task
+
+    def link_task(task: dict[str, Any], by: str, item_id: Optional[str] = None,
+                  meeting_id: Optional[str] = None, owner: Optional[str] = None) -> None:
+        links = task.setdefault("links", {"item_ids": [], "meeting_ids": []})
+        if item_id:
+            links["item_ids"] = (links.get("item_ids") or [])[-(ledger_mod.MAX_LINKS - 1):] + [item_id]
+            ledger_mod.record(task, by, "link_item", None, item_id)
+        if meeting_id:
+            links["meeting_ids"] = (links.get("meeting_ids") or [])[-(ledger_mod.MAX_LINKS - 1):] + [meeting_id]
+            ledger_mod.record(task, by, "link_meeting", None, meeting_id)
+        if owner and not task.get("owner"):
+            ledger_mod.record(task, by, "owner", None, owner)
+            task["owner"] = owner
+        if task["status"] in ("todo", "checking", "held"):
+            ledger_mod.record(task, by, "status", task["status"], "doing")
+            task["status"] = "doing"
+        ledger_call(lambda: ledger.put(task))
+
+    def sync_links(tasks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """진행 중인 일의 연결 항목·회의가 모두 끝났으면 '확인 중'으로(완료는 비서실장·제이슨이 확인 뒤에만)."""
+        doing = [t for t in tasks if t["status"] == "doing" and (t.get("links", {}).get("item_ids") or t.get("links", {}).get("meeting_ids"))]
+        if not doing:
+            return tasks
+        with store.lock:
+            items = {i["id"]: i for i in store.load()}
+            meetings = {m["id"]: m for m in mstore.load()}
+        for t in doing:
+            states = [items[i]["status"] == "done" for i in t["links"].get("item_ids") or [] if i in items]
+            states += [meetings[m].get("status") == "ended" for m in t["links"].get("meeting_ids") or [] if m in meetings]
+            if states and all(states):
+                ledger_mod.record(t, "relay", "status", "doing", "checking")
+                t["status"] = "checking"
+                ledger_call(lambda t=t: ledger.put(t))
+        return tasks
+
+    def require_ledger_reader(
+        authorization: Optional[str] = Header(default=None),
+        x_api_key: Optional[str] = Header(default=None),
+    ) -> Principal:
+        """요약 읽기: 비서실장·제이슨 + 그록봇 키(현황판 반영 담당)."""
+        principal = key_principal(x_api_key) or _session_principal(authorization)
+        if principal is None:
+            raise HTTPException(401, "unauthorized")
+        if principal.is_session or principal.name in CHIEF_KEY_NAMES or "grokbot" in principal.sources:
+            return principal
+        raise HTTPException(403, "not allowed")
+
+    @app.get("/api/muse-chat/ledger")
+    def ledger_list(
+        status: str = Query(default="open", max_length=20),
+        limit: int = Query(default=50, ge=1, le=200),
+        _: Principal = Depends(require_chief),
+    ) -> dict[str, Any]:
+        everything = sync_links(ledger_call(ledger.all))
+        tasks = everything
+        if status == "open":
+            tasks = [t for t in tasks if t["status"] in ledger_mod.OPEN_STATUSES]
+        elif status != "all":
+            if status not in ledger_mod.STATUSES:
+                raise HTTPException(422, "unknown status")
+            tasks = [t for t in tasks if t["status"] == status]
+        counts = {st: 0 for st in ledger_mod.STATUSES}
+        for t in everything:
+            counts[t["status"]] = counts.get(t["status"], 0) + 1
+        picked = tasks[-limit:]
+        return {"count": len(picked), "tasks": list(reversed(picked)), "counts": counts, "store": ledger.kind}
+
+    @app.post("/api/muse-chat/ledger")
+    def ledger_create(body: LedgerCreateBody, principal: Principal = Depends(require_chief)) -> dict[str, Any]:
+        if ledger_mod.looks_sensitive(body.title, body.request, body.approval):
+            raise HTTPException(422, "계좌번호·긴 숫자는 업무 대장에 넣지 않습니다")
+        by = who(principal)
+        task = ledger_call(lambda: ledger.create(lambda tid: ledger_mod.new_task(
+            tid, body.title.strip(), body.request.strip(), (body.owner or "").strip() or None, body.due,
+            (body.approval or "").strip() or None, by)))
+        return {"ok": True, "task": task}
+
+    @app.get("/api/muse-chat/ledger/summary")
+    def ledger_summary(_: Principal = Depends(require_ledger_reader)) -> dict[str, Any]:
+        tasks = sync_links(ledger_call(ledger.all))
+        return {"text": ledger_mod.summary_text(tasks), "open": sum(t["status"] in ledger_mod.OPEN_STATUSES for t in tasks)}
+
+    @app.get("/api/muse-chat/ledger/{task_id}")
+    def ledger_get(task_id: str, _: Principal = Depends(require_chief)) -> dict[str, Any]:
+        return {"task": sync_links([ledger_task_or_404(task_id)])[0]}
+
+    @app.post("/api/muse-chat/ledger/{task_id}/update")
+    def ledger_update(task_id: str, body: LedgerUpdateBody, principal: Principal = Depends(require_chief)) -> dict[str, Any]:
+        if ledger_mod.looks_sensitive(body.title, body.approval, body.evidence):
+            raise HTTPException(422, "계좌번호·긴 숫자는 업무 대장에 넣지 않습니다")
+        task = ledger_task_or_404(task_id)
+        by = who(principal)
+        if body.evidence and body.evidence.strip():
+            task.setdefault("evidence", []).append({"at": ledger_mod.now_iso(), "by": by, "text": body.evidence.strip()})
+            task["evidence"] = task["evidence"][-ledger_mod.MAX_EVIDENCE:]
+            ledger_mod.record(task, by, "evidence", None, "+1")
+        for field in ("title", "owner", "due", "approval"):
+            value = getattr(body, field)
+            if value is None:
+                continue
+            value = value.strip() or None
+            if field == "title" and not value:
+                continue
+            if task.get(field) != value:
+                ledger_mod.record(task, by, field, task.get(field), value)
+                task[field] = value
+        if body.status and body.status != task["status"]:
+            # '완료'는 확인한 근거가 있을 때만(비서실장). 제이슨은 언제든 정할 수 있다.
+            if body.status == "done" and by == "chief" and not task.get("evidence"):
+                raise HTTPException(409, "완료로 바꾸려면 확인한 근거(evidence)가 먼저 필요합니다")
+            ledger_mod.record(task, by, "status", task["status"], body.status)
+            task["status"] = body.status
+        if body.link_item_id or body.link_meeting_id:
+            link_task(task, by, item_id=body.link_item_id, meeting_id=body.link_meeting_id)
+        else:
+            task["updated_at"] = ledger_mod.now_iso()
+            ledger_call(lambda: ledger.put(task))
+        return {"ok": True, "task": task}
 
     @app.get("/api/muse-chat/replies")
     def replies(
