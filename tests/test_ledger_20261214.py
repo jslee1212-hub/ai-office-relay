@@ -41,11 +41,11 @@ def test_only_chief_or_login(client):
 
 
 def test_grokbot_can_read_summary_only(client):
-    make(client, H["claude"], owner="그록봇", approval="메일 발송")
+    make(client, H["claude"], owner="chief", approval="메일 발송")
     res = client.get(f"{LG}/summary", headers=H["grokbot"])
     assert res.status_code == 200
     text = res.json()["text"]
-    assert "업무 대장 요약" in text and "■ 대기 1" in text and "승인 필요: 메일 발송" in text
+    assert "업무 대장 요약" in text and "■ 대기 1" in text and "승인 필요: 메일 발송" in text and "담당 비서실장" in text
     assert client.get(f"{LG}/summary", headers=H["web"]).status_code == 403
 
 

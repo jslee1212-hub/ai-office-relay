@@ -65,7 +65,7 @@ def record(task: dict[str, Any], by: str, field: str, old: Any, new: Any) -> Non
     task["updated_at"] = now_iso()
 
 
-def summary_text(tasks: list[dict[str, Any]], done_days: int = 7) -> str:
+def summary_text(tasks: list[dict[str, Any]], done_days: int = 7, label: Any = None) -> str:
     """현황판에 옮길 요약(그록봇이 읽어 반영). 금액·계좌 등은 대장에 애초에 넣지 않는다."""
     cutoff = (datetime.now(timezone.utc) - timedelta(days=done_days)).isoformat()
     lines = [f"[업무 대장 요약 · {datetime.now(KST).strftime('%m/%d %H:%M')} KST · 원본: 릴레이 DB]"]
@@ -78,7 +78,7 @@ def summary_text(tasks: list[dict[str, Any]], done_days: int = 7) -> str:
         for t in sorted(group, key=lambda x: x["created_at"]):
             extra = []
             if t.get("owner"):
-                extra.append(f"담당 {t['owner']}")
+                extra.append(f"담당 {label(t['owner']) if label else t['owner']}")
             if t.get("due"):
                 extra.append(f"기한 {t['due']}")
             if t.get("approval"):

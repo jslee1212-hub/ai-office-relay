@@ -2578,7 +2578,7 @@ def create_app() -> FastAPI:
     @app.get("/api/muse-chat/ledger/summary")
     def ledger_summary(_: Principal = Depends(require_ledger_reader)) -> dict[str, Any]:
         tasks = sync_links(ledger_call(ledger.all))
-        return {"text": ledger_mod.summary_text(tasks), "open": sum(t["status"] in ledger_mod.OPEN_STATUSES for t in tasks)}
+        return {"text": ledger_mod.summary_text(tasks, label=agent_short), "open": sum(t["status"] in ledger_mod.OPEN_STATUSES for t in tasks)}
 
     @app.get("/api/muse-chat/ledger/{task_id}")
     def ledger_get(task_id: str, _: Principal = Depends(require_chief)) -> dict[str, Any]:
