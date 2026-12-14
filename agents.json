@@ -46,7 +46,8 @@
     "session_only": true,
     "app_url": "https://claude.ai/",
     "chat": true,
-    "meeting": true
+    "meeting": true,
+    "chief": true
   },
   {
     "id": "gemini",

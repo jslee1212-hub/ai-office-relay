@@ -44,7 +44,7 @@ DEFAULT_AGENTS: list[dict[str, Any]] = [
 AGENT_ID_RE = re.compile(r"^[a-z][a-z0-9_-]{1,23}$")
 WAKE_KINDS = ("poll", "webhook", "trigger", "api")
 API_PROVIDERS = ("gemini",)
-RESERVED_SOURCES = ("agent-room", "jason")
+RESERVED_SOURCES = ("agent-room", "jason", "chief")
 AGENTS_FILE_ERROR: Optional[str] = None
 
 
@@ -123,7 +123,9 @@ def agent_enabled(source: str) -> bool:
 
 def agent_short(source: str) -> str:
     if source == "jason":
-        return "재성님"
+        return "제이슨"
+    if source == "chief":
+        return "비서실장"
     if source == "agent-room":
         return AGENT_BY_ID.get("web", {}).get("short", "뮤즈")
     agent = AGENT_BY_ID.get(source)
@@ -144,6 +146,11 @@ KEY_SCOPES = {
     for a in AGENTS
     if a.get("wake") != "api"  # [3판] API형은 밖에서 릴레이를 부르지 않으므로 릴레이 키가 없다
 }
+# [2단계 비서실장 2026-12-14] 명부에서 "chief": true 인 비서의 키는 비서실장 API(/api/muse-chat/chief/*)를 쓸 수 있다.
+CHIEF_KEY_NAMES = frozenset(str(a.get("key_name") or a["id"]) for a in AGENTS if a.get("chief") and a.get("wake") != "api")
+CHIEF_TAG = "[비서실장 배정 · 제이슨 승인 아님]"
+CHIEF_SEND_PER_HOUR = 30
+CHIEF_MEETINGS_PER_HOUR = 6
 # 예전 공용 키(RELAY_SHARED_KEY)는 이전 기간에만 쓴다. 그록봇 항목은 다룰 수 없다.
 LEGACY_KEY_SOURCES = ("web", "agent-room", "pickle")
 REWAKE_MIN_SECONDS = 600  # 사람이 누르는 '다시 깨우기'는 항목당 10분에 한 번
@@ -782,6 +789,8 @@ def post_agent_webhook(item: dict[str, Any]) -> bool:
     if item.get("meeting_id"):
         payload["meeting_id"] = item["meeting_id"]
         payload["meeting_role"] = item.get("meeting_role") or "turn"
+    if item.get("by") == "chief":
+        payload["by"] = "chief"  # 비서실장 배정(제이슨 승인 아님)
     if item.get("attachments"):
         payload["attachments"] = attachments_for_ai(item)
     body = json.dumps(
@@ -819,7 +828,7 @@ def post_agent_trigger(item: dict[str, Any]) -> bool:
 
     CLAUDE_TRIGGER_URL: 루틴 실행(fire) 주소, CLAUDE_TRIGGER_TOKEN: 그 루틴의 API 토큰.
     CLAUDE_TRIGGER_EXTRA_HEADERS: 필요하면 JSON 객체로 추가 헤더(예: API 버전 헤더). 그록봇이 쓰는 호출과 맞춘다.
-    본문 text 에는 재성님이 쓴 글과 항목 id 만 넣는다(재성님 로그인으로만 만들 수 있는 항목).
+    본문 text 에는 제이슨(또는 비서실장)이 쓴 글과 항목 id 만 넣는다.
     """
     source = item["source"]
     url, token = agent_env(source, "TRIGGER_URL"), agent_env(source, "TRIGGER_TOKEN")
@@ -837,8 +846,10 @@ def post_agent_trigger(item: dict[str, Any]) -> bool:
     if item.get("meeting_id"):
         where = "AI 비서실 회의 정리" if item.get("meeting_role") == "summary" else "AI 비서실 회의 차례"
         head = f"[AI 비서실] {where}입니다(meeting_id: {item['meeting_id']}).\n"
+    elif item.get("by") == "chief":
+        head = "[AI 비서실] 비서실장(클로드 메인)이 배정한 일입니다. 제이슨 승인이 아닙니다.\n"
     else:
-        head = f"[AI 비서실] 재성님이 대시보드 '개별 대화 > {agent_short(source)}'에 쓴 글입니다.\n"
+        head = f"[AI 비서실] 제이슨이 대시보드 '개별 대화 > {agent_short(source)}'에 쓴 글입니다.\n"
     text = (
         head
         + f"item_id: {item['id']}\n"
@@ -1163,8 +1174,8 @@ def clip(text: str, limit: int) -> str:
 
 
 def context_lines(meeting: dict[str, Any], count: int, total: int) -> list[str]:
-    """최근 발언(재성님 발언 포함)을 오래된 순으로, 발언당 600자·전체 total 자 안에서."""
-    picked = [u for u in meeting.get("utterances") or [] if u.get("kind") in ("say", "human")][-count:]
+    """최근 발언(제이슨·비서실장 발언 포함)을 오래된 순으로, 발언당 600자·전체 total 자 안에서."""
+    picked = [u for u in meeting.get("utterances") or [] if u.get("kind") in ("say", "human", "chief")][-count:]
     lines = [f"- {agent_short(u['speaker'])}: {clip(u.get('text', ''), CONTEXT_EACH_CHARS)}" for u in picked]
     while lines and sum(len(x) for x in lines) > total:
         lines.pop(0)
@@ -1177,13 +1188,20 @@ def describe_meeting_attachments(meeting: dict[str, Any]) -> str:
     return "\n[첨부]\n" + describe_attachments({"attachments": meeting["attachments"]}) + "\n"
 
 
+def opener_line(meeting: dict[str, Any]) -> str:
+    if meeting.get("opened_by") == "chief":
+        return "회의 연 사람: 비서실장(클로드 메인) — 제이슨 승인 아님. 결정·승인은 제이슨만 한다.\n"
+    return ""
+
+
 def build_turn_message(meeting: dict[str, Any], speaker: str, turn_no: int) -> str:
     names = ", ".join(agent_short(p) for p in meeting["participants"] if p not in meeting.get("removed", []))
     lines = context_lines(meeting, CONTEXT_UTTERANCES, CONTEXT_TOTAL_CHARS)
     return (
         f"[AI 비서실 회의 {turn_no}/{meeting['max_turns']} · 참가: {names} · 이번 차례: {agent_short(speaker)}]\n"
         f"meeting_id: {meeting['id']}\n"
-        f"주제: {meeting['topic']}\n"
+        + opener_line(meeting)
+        + f"주제: {meeting['topic']}\n"
         + describe_meeting_attachments(meeting)
         + "\n최근 발언(오래된 순):\n"
         + ("\n".join(lines) if lines else "- (아직 없음 — 첫 발언입니다)")
@@ -1198,14 +1216,15 @@ def build_summary_message(meeting: dict[str, Any], speaker: str) -> str:
     return (
         f"[AI 비서실 회의 정리 · 정리 담당: {agent_short(speaker)}]\n"
         f"meeting_id: {meeting['id']}\n"
-        f"주제: {meeting['topic']}\n"
+        + opener_line(meeting)
+        + f"주제: {meeting['topic']}\n"
         + describe_meeting_attachments(meeting)
         + "\n발언(오래된 순):\n"
         + ("\n".join(lines) if lines else "- (발언 없음)")
         + "\n\n위 회의를 결론 카드로 정리해 주세요. 답 본문은 아래 JSON 하나만:\n"
         '{"summary": "한두 줄 요약", "decided": ["결정된 것"], "held": ["보류된 것"], '
         '"owners": {"할 일": "담당 비서"}, "approval_needed": false}\n'
-        "approval_needed 는 재성님 승인이 필요하면 true 또는 \"무엇을 승인\" 문자열."
+        "approval_needed 는 제이슨 승인이 필요하면 true 또는 \"무엇을 승인\" 문자열."
     )
 
 
@@ -1338,6 +1357,17 @@ class MeetingSayBody(BaseModel):
     text: str = Field(min_length=1, max_length=4000)
 
 
+class ChiefSendBody(BaseModel):
+    to: str = Field(min_length=1, max_length=40)
+    message: str = Field(default="", max_length=8000)
+    attachment_ids: Optional[list[str]] = Field(default=None, max_length=MAX_ATTACHMENTS_PER_MESSAGE)
+
+
+class ChiefAckBody(BaseModel):
+    meeting_ids: Optional[list[str]] = Field(default=None, max_length=100)
+    item_ids: Optional[list[str]] = Field(default=None, max_length=100)
+
+
 # ---------------------------------------------------------------- app
 def create_app() -> FastAPI:
     app = FastAPI(title="AI Office Relay", docs_url=None, redoc_url=None)
@@ -1427,6 +1457,29 @@ def create_app() -> FastAPI:
             raise HTTPException(401, "login required")
         return principal
 
+    def require_chief(
+        authorization: Optional[str] = Header(default=None),
+        x_api_key: Optional[str] = Header(default=None),
+    ) -> Principal:
+        """비서실장 API: 명부에서 chief 로 지정된 비서의 키, 또는 제이슨 로그인."""
+        principal = key_principal(x_api_key) or _session_principal(authorization)
+        if principal is None:
+            raise HTTPException(401, "unauthorized")
+        if not principal.is_session and principal.name not in CHIEF_KEY_NAMES:
+            raise HTTPException(403, "chief only")
+        return principal
+
+    chief_hits: dict[str, list[float]] = {"send": [], "meeting": []}
+
+    def chief_rate(kind: str, limit: int) -> None:
+        now = time.time()
+        hits = [t for t in chief_hits[kind] if now - t < 3600]
+        if len(hits) >= limit:
+            chief_hits[kind] = hits
+            raise HTTPException(429, f"chief {kind} limit {limit}/hour")
+        hits.append(now)
+        chief_hits[kind] = hits
+
     def source_filter(source: Optional[str]) -> Optional[set[str]]:
         if not source:
             return None
@@ -1515,7 +1568,7 @@ def create_app() -> FastAPI:
         active = active_participants(m)
         reason = None
         if m.get("wrap_requested"):
-            reason = "wrapped_by_user"
+            reason = "wrapped_by_chief" if m.get("wrap_by") == "chief" else "wrapped_by_user"
         elif m.get("consensus"):
             reason = "consensus"
         elif m["turn_count"] >= m["max_turns"]:
@@ -2090,6 +2143,9 @@ def create_app() -> FastAPI:
 
     @app.post("/api/meetings")
     def create_meeting(body: MeetingCreateBody, _: Principal = Depends(require_session)) -> dict[str, Any]:
+        return open_meeting(body, "jason")
+
+    def open_meeting(body: MeetingCreateBody, opener: str) -> dict[str, Any]:
         parts = list(dict.fromkeys(body.participants))
         if len(parts) < MEETING_MIN_PARTICIPANTS:
             raise HTTPException(422, "pick at least 2 different participants")
@@ -2131,8 +2187,11 @@ def create_app() -> FastAPI:
                 "ended_reason": None,
                 "current_item_id": None,
                 "current_speaker": None,
+                "opened_by": opener,
             }
-            add_utterance(m, "jason", "human", topic)
+            if opener == "chief":
+                m["chief_acked"] = False
+            add_utterance(m, opener, "chief" if opener == "chief" else "human", topic)
             meetings.append(m)
             wakes = [] if busy else advance(m, meetings, items)
             store.save(items)
@@ -2185,6 +2244,9 @@ def create_app() -> FastAPI:
 
     @app.post("/api/meetings/{meeting_id}/wrap")
     def wrap_meeting(meeting_id: str, _: Principal = Depends(require_session)) -> dict[str, Any]:
+        return meeting_wrap(meeting_id, "제이슨")
+
+    def meeting_wrap(meeting_id: str, who: str) -> dict[str, Any]:
         """마무리: 지금 차례를 닫고 정리 담당에게 결론 카드를 맡긴다."""
         def fn(m: dict[str, Any], meetings: list[dict[str, Any]], items: list[dict[str, Any]]) -> list[dict[str, Any]]:
             if m["status"] == "queued":
@@ -2192,34 +2254,41 @@ def create_app() -> FastAPI:
             if m["status"] != "running" or m.get("phase") == "summary":
                 raise HTTPException(409, "meeting is not in discussion")
             m["wrap_requested"] = True
+            m["wrap_by"] = "chief" if who == "비서실장" else "jason"
             cur = find_item(items, m.get("current_item_id"))
             if cur is not None and cur["status"] == "pending":
-                close_turn(m, cur, "cancel", "[취소] 재성님이 마무리를 요청함")
+                close_turn(m, cur, "cancel", f"[취소] {who}이 마무리를 요청함")
             return advance(m, meetings, items)
 
         return meeting_action(meeting_id, fn)
 
     @app.post("/api/meetings/{meeting_id}/stop")
     def stop_meeting(meeting_id: str, _: Principal = Depends(require_session)) -> dict[str, Any]:
+        return meeting_stop(meeting_id, "제이슨")
+
+    def meeting_stop(meeting_id: str, who: str) -> dict[str, Any]:
         """멈춤: 결론 카드 없이 그 자리에서 끝낸다."""
         def fn(m: dict[str, Any], meetings: list[dict[str, Any]], items: list[dict[str, Any]]) -> list[dict[str, Any]]:
             if m["status"] == "ended":
                 raise HTTPException(409, "meeting already ended")
             cur = find_item(items, m.get("current_item_id"))
             if cur is not None and cur["status"] == "pending":
-                close_turn(m, cur, "cancel", "[취소] 재성님이 회의를 멈춤")
-            return end_meeting(m, meetings, items, "stopped_by_user")
+                close_turn(m, cur, "cancel", f"[취소] {who}이 회의를 멈춤")
+            return end_meeting(m, meetings, items, "stopped_by_chief" if who == "비서실장" else "stopped_by_user")
 
         return meeting_action(meeting_id, fn)
 
     @app.post("/api/meetings/{meeting_id}/say")
     def say_in_meeting(meeting_id: str, body: MeetingSayBody, _: Principal = Depends(require_session)) -> dict[str, Any]:
-        """재성님 끼어들기: 기록에 남고 다음 차례 비서가 읽는다(턴 수는 안 늘림). @이름이면 다음 차례 지목."""
+        return meeting_say(meeting_id, body.text, "jason")
+
+    def meeting_say(meeting_id: str, text: str, who: str) -> dict[str, Any]:
+        """제이슨(또는 비서실장) 끼어들기: 기록에 남고 다음 차례 비서가 읽는다(턴 수는 안 늘림). @이름이면 다음 차례 지목."""
         def fn(m: dict[str, Any], meetings: list[dict[str, Any]], items: list[dict[str, Any]]) -> list[dict[str, Any]]:
             if m["status"] == "ended":
                 raise HTTPException(409, "meeting already ended")
-            add_utterance(m, "jason", "human", body.text)
-            mention = find_mention(m, body.text, "jason")
+            add_utterance(m, who, "chief" if who == "chief" else "human", text)
+            mention = find_mention(m, text, who)
             if not mention:
                 return []
             m["next_override"] = mention
@@ -2227,8 +2296,8 @@ def create_app() -> FastAPI:
             cur = find_item(items, m.get("current_item_id"))
             if (m["status"] == "running" and cur is not None and cur["status"] == "pending"
                     and cur.get("meeting_role") == "turn" and cur["source"] != mention):
-                close_turn(m, cur, "cancel", "[거둠] 재성님이 다른 비서를 지목")
-                add_utterance(m, cur["source"], "handoff", f"재성님 지목으로 {agent_short(mention)}에게 차례가 넘어감")
+                close_turn(m, cur, "cancel", f"[거둠] {agent_short(who)}이 다른 비서를 지목")
+                add_utterance(m, cur["source"], "handoff", f"{agent_short(who)} 지목으로 {agent_short(mention)}에게 차례가 넘어감")
                 m["last_speaker"] = cur["source"]
                 return advance(m, meetings, items)
             return []
@@ -2242,10 +2311,112 @@ def create_app() -> FastAPI:
             cur = find_item(items, m.get("current_item_id"))
             if m["status"] != "running" or cur is None or cur["status"] != "pending":
                 raise HTTPException(409, "no turn in progress")
-            close_turn(m, cur, "skip", "[넘김] 재성님이 다음 차례로 넘김", by_user=True)
+            close_turn(m, cur, "skip", "[넘김] 제이슨이 다음 차례로 넘김", by_user=True)
             return advance(m, meetings, items)
 
         return meeting_action(meeting_id, fn)
+
+    # --- [2단계 비서실장 2026-12-14] 클로드 메인이 회의를 열고, 결론을 읽고, 일을 배정한다.
+    # 외부 발송(메일·게시 등)은 여기서 하지 않는다. 배정 글에는 '제이슨 승인 아님' 표시가 붙는다.
+    @app.post("/api/muse-chat/chief/meetings")
+    def chief_open_meeting(body: MeetingCreateBody, _: Principal = Depends(require_chief)) -> dict[str, Any]:
+        chief_rate("meeting", CHIEF_MEETINGS_PER_HOUR)
+        return open_meeting(body, "chief")
+
+    @app.get("/api/muse-chat/chief/meetings")
+    def chief_list_meetings(limit: int = Query(default=10, ge=1, le=50), _: Principal = Depends(require_chief)) -> dict[str, Any]:
+        return list_meetings(limit=limit, _=_)
+
+    @app.get("/api/muse-chat/chief/meetings/{meeting_id}")
+    def chief_get_meeting(meeting_id: str, _: Principal = Depends(require_chief)) -> dict[str, Any]:
+        return get_meeting(meeting_id, _=_)
+
+    @app.post("/api/muse-chat/chief/meetings/{meeting_id}/say")
+    def chief_say(meeting_id: str, body: MeetingSayBody, _: Principal = Depends(require_chief)) -> dict[str, Any]:
+        return meeting_say(meeting_id, body.text, "chief")
+
+    @app.post("/api/muse-chat/chief/meetings/{meeting_id}/wrap")
+    def chief_wrap(meeting_id: str, _: Principal = Depends(require_chief)) -> dict[str, Any]:
+        return meeting_wrap(meeting_id, "비서실장")
+
+    @app.post("/api/muse-chat/chief/meetings/{meeting_id}/stop")
+    def chief_stop(meeting_id: str, _: Principal = Depends(require_chief)) -> dict[str, Any]:
+        return meeting_stop(meeting_id, "비서실장")
+
+    @app.post("/api/muse-chat/chief/send")
+    def chief_send(body: ChiefSendBody, _: Principal = Depends(require_chief)) -> dict[str, Any]:
+        """비서 한 명에게 일을 배정한다(개별 대화 항목, by=chief). 클로드 자신·꺼진 비서에게는 못 보낸다."""
+        agent = AGENT_BY_ID.get(body.to)
+        if agent is None or not agent.get("enabled", True) or not agent.get("chat", True) or agent.get("chief"):
+            raise HTTPException(422, f"cannot assign to: {body.to[:40]}")
+        attachments = resolve_attachments(body.attachment_ids)
+        if not body.message.strip() and not attachments:
+            raise HTTPException(400, "message or attachment required")
+        chief_rate("send", CHIEF_SEND_PER_HOUR)
+        with store.lock:
+            items = store.load()
+            item = new_item(f"{CHIEF_TAG}\n{body.message}", body.to)
+            item["by"] = "chief"
+            item["channel"] = "chief"
+            item["chief_acked"] = False
+            if attachments:
+                item["attachments"] = attachments
+            if item["source"] in WAKERS:
+                item["last_wake_at"] = item["created_at"]
+                item["wake_count"] = 1
+            items.append(item)
+            store.save(items)
+        if item["source"] in WAKERS and WAKERS[item["source"]][0]():
+            run_background(wake, dict(item))
+        return {"ok": True, "item": item}
+
+    @app.get("/api/muse-chat/chief/items")
+    def chief_items(
+        ids: Optional[str] = None,
+        limit: int = Query(default=20, ge=1, le=100),
+        _: Principal = Depends(require_chief),
+    ) -> dict[str, Any]:
+        wanted = {x.strip() for x in (ids or "").split(",") if x.strip()}
+        with store.lock:
+            items = [i for i in store.load() if i.get("by") == "chief" and (not wanted or i["id"] in wanted)]
+        items.sort(key=lambda i: i["created_at"])
+        return {"count": len(items[-limit:]), "items": items[-limit:]}
+
+    @app.get("/api/muse-chat/chief/inbox")
+    def chief_inbox(_: Principal = Depends(require_chief)) -> dict[str, Any]:
+        """비서실장이 아직 안 읽은 것: 끝난 '비서실장이 연 회의'(결론 카드)와 답이 온 배정 항목."""
+        wake_all(tick())
+        with store.lock:
+            meetings = mstore.load()
+            items = store.load()
+            ended = [
+                {k: m.get(k) for k in ("id", "topic", "status", "ended_reason", "ended_at", "conclusion", "participants")}
+                for m in meetings
+                if m.get("opened_by") == "chief" and m.get("status") == "ended" and not m.get("chief_acked")
+            ]
+            running = [m["id"] for m in meetings if m.get("opened_by") == "chief" and m.get("status") != "ended"]
+            done = [i for i in items if i.get("by") == "chief" and i["status"] == "done" and not i.get("chief_acked")]
+            waiting = [i["id"] for i in items if i.get("by") == "chief" and i["status"] != "done"]
+        return {"meetings": ended, "items": done, "running_meetings": running, "waiting_items": waiting}
+
+    @app.post("/api/muse-chat/chief/ack")
+    def chief_ack(body: ChiefAckBody, _: Principal = Depends(require_chief)) -> dict[str, Any]:
+        mids, iids = set(body.meeting_ids or []), set(body.item_ids or [])
+        acked = 0
+        with store.lock:
+            meetings = mstore.load()
+            for m in meetings:
+                if m["id"] in mids and m.get("opened_by") == "chief" and not m.get("chief_acked"):
+                    m["chief_acked"] = True
+                    acked += 1
+            items = store.load()
+            for i in items:
+                if i["id"] in iids and i.get("by") == "chief" and not i.get("chief_acked"):
+                    i["chief_acked"] = True
+                    acked += 1
+            mstore.save(meetings)
+            store.save(items)
+        return {"ok": True, "acked": acked}
 
     @app.get("/api/muse-chat/replies")
     def replies(

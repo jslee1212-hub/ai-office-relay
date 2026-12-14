@@ -267,7 +267,7 @@ def test_say_adds_human_line_and_mention(client, owner, woken):
     # [2판] 지목하면 뮤즈 차례를 거두고 피클에게 바로 넘긴다(턴 안 씀)
     assert pend(client, "web") == []
     item = pend(client, "pickle")[0]
-    assert "재성님: 예산 얘기는 빼고 @피클 먼저" in item["message"]
+    assert "제이슨: 예산 얘기는 빼고 @피클 먼저" in item["message"]
     cur = meeting(client, owner, m["id"])
     assert cur["turn_count"] == 0 and cur["current"]["speaker"] == "pickle"
     assert any(u["kind"] == "handoff" for u in cur["utterances"]) and cur.get("skips", {}).get("web", 0) == 0
