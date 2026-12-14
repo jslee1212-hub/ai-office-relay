@@ -151,6 +151,15 @@ CHIEF_KEY_NAMES = frozenset(str(a.get("key_name") or a["id"]) for a in AGENTS if
 CHIEF_TAG = "[비서실장 배정 · 제이슨 승인 아님]"
 CHIEF_SEND_PER_HOUR = 30
 CHIEF_MEETINGS_PER_HOUR = 6
+# [제이슨 결정 B3 2026-12-14] 그록봇에게는 비서실장 배정을 하루(KST) 5건까지만. Render 환경변수로 바꿀 수 있다.
+CHIEF_PER_DAY_DEFAULT = {"grokbot": 5}
+
+
+def chief_daily_limit(agent_id: str) -> Optional[int]:
+    raw = os.environ.get(f"CHIEF_{env_prefix(agent_id)}_PER_DAY", "").strip()
+    if raw.isdigit():
+        return int(raw)
+    return CHIEF_PER_DAY_DEFAULT.get(agent_id)
 # 예전 공용 키(RELAY_SHARED_KEY)는 이전 기간에만 쓴다. 그록봇 항목은 다룰 수 없다.
 LEGACY_KEY_SOURCES = ("web", "agent-room", "pickle")
 REWAKE_MIN_SECONDS = 600  # 사람이 누르는 '다시 깨우기'는 항목당 10분에 한 번
@@ -973,6 +982,14 @@ WEEKDAYS_KO = "월화수목금토일"
 def now_kst_text() -> str:
     t = datetime.now(KST)
     return f"{t.year}년 {t.month}월 {t.day}일({WEEKDAYS_KO[t.weekday()]}) {t.hour:02d}:{t.minute:02d}"
+
+
+def kst_day(iso: Optional[str]) -> str:
+    """ISO 시각 → KST 날짜(YYYY-MM-DD). 못 읽으면 빈 문자열."""
+    try:
+        return datetime.fromisoformat(str(iso)).astimezone(KST).date().isoformat()
+    except ValueError:
+        return ""
 
 
 def api_system_prompt(source: str) -> str:
@@ -2352,9 +2369,16 @@ def create_app() -> FastAPI:
         attachments = resolve_attachments(body.attachment_ids)
         if not body.message.strip() and not attachments:
             raise HTTPException(400, "message or attachment required")
-        chief_rate("send", CHIEF_SEND_PER_HOUR)
         with store.lock:
             items = store.load()
+            daily = chief_daily_limit(body.to)
+            if daily is not None:
+                today = datetime.now(KST).date().isoformat()
+                used = sum(1 for i in items if i.get("by") == "chief" and i["source"] == body.to
+                           and kst_day(i["created_at"]) == today)
+                if used >= daily:
+                    raise HTTPException(429, f"chief daily limit for {body.to}: {daily}")
+            chief_rate("send", CHIEF_SEND_PER_HOUR)
             item = new_item(f"{CHIEF_TAG}\n{body.message}", body.to)
             item["by"] = "chief"
             item["channel"] = "chief"

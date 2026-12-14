@@ -122,3 +122,17 @@ def test_trigger_and_webhook_mark_chief_items(monkeypatch):
     g["by"] = "chief"
     assert relay.post_agent_webhook(g)
     assert json.loads(sent[-1])["by"] == "chief"
+
+
+def test_grokbot_daily_limit_from_chief(client, woken, monkeypatch, owner):
+    """[제이슨 결정 B3] 비서실장 → 그록봇 배정은 하루 5건(환경변수로 조정). 제이슨 로그인 전송은 제한 없음."""
+    monkeypatch.setenv("CHIEF_GROKBOT_PER_DAY", "2")
+    codes = [client.post(f"{C}/send", json={"to": "grokbot", "message": f"일 {n}"}, headers=H["claude"]).status_code
+             for n in range(3)]
+    assert codes == [200, 200, 429]
+    assert len(woken) == 2
+    # 다른 비서는 하루 제한이 없다
+    assert client.post(f"{C}/send", json={"to": "pickle", "message": "x"}, headers=H["claude"]).status_code == 200
+    assert client.post("/api/muse-chat/send", json={"message": "직접", "source": "grokbot"}, headers=owner).status_code == 200
+    monkeypatch.delenv("CHIEF_GROKBOT_PER_DAY")
+    assert relay.chief_daily_limit("grokbot") == 5 and relay.chief_daily_limit("pickle") is None
