@@ -85,7 +85,7 @@ def test_agents_endpoint_lists_registry_without_secrets(client, owner, woken):
     assert res.status_code == 200
     body = res.json()
     ids = [a["id"] for a in body["agents"]]
-    assert ids == ["web", "pickle", "grokbot", "claude"]
+    assert ids == ["web", "pickle", "grokbot", "claude", "gemini"]
     by = {a["id"]: a for a in body["agents"]}
     assert by["web"]["short"] == "뮤즈" and by["claude"]["app_url"] == "https://claude.ai/"
     assert by["grokbot"]["configured"] is True and by["grokbot"]["session_only"] is True
@@ -98,25 +98,25 @@ def test_agents_endpoint_lists_registry_without_secrets(client, owner, woken):
 
 def test_registry_file_adds_new_agent_with_own_key(tmp_path, monkeypatch, env):
     agents = json.load(open(relay.agents_file_path(), encoding="utf-8"))
-    agents.append({"id": "gemini", "name": "제미나이", "short": "제미나이", "wake": "poll", "poll_sec": 120})
+    agents.append({"id": "perplexity", "name": "퍼플렉시티", "short": "퍼플", "wake": "poll", "poll_sec": 120})
     path = tmp_path / "agents.json"
     path.write_text(json.dumps(agents, ensure_ascii=False), encoding="utf-8")
     monkeypatch.setenv("AGENTS_FILE", str(path))
-    monkeypatch.setenv("GEMINI_API_KEY", "gemini-key-0123456789")
+    monkeypatch.setenv("PERPLEXITY_API_KEY", "perplexity-key-0123456789")
     import importlib
 
     mod = importlib.reload(relay)
     try:
-        assert "gemini" in mod.SOURCES and mod.KEY_SCOPES["gemini"] == ("GEMINI_API_KEY", ("gemini",))
+        assert "perplexity" in mod.SOURCES and mod.KEY_SCOPES["perplexity"] == ("PERPLEXITY_API_KEY", ("perplexity",))
         monkeypatch.setattr(mod, "run_background", lambda fn, *a: fn(*a))
         c = TestClient(mod.create_app())
         token, _ = mod.issue_session_token("owner@example.com")
         own = {"Authorization": "Bearer " + token}
-        assert c.post("/api/muse-chat/send", json={"message": "안녕", "source": "gemini"}, headers=own).status_code == 200
-        gk = {"X-API-Key": "gemini-key-0123456789"}
+        assert c.post("/api/muse-chat/send", json={"message": "안녕", "source": "perplexity"}, headers=own).status_code == 200
+        gk = {"X-API-Key": "perplexity-key-0123456789"}
         items = c.get("/api/muse-chat/pending", headers=gk).json()["items"]
-        assert [i["source"] for i in items] == ["gemini"]
-        # 제미나이 키로 다른 비서 항목은 못 본다
+        assert [i["source"] for i in items] == ["perplexity"]
+        # 새 비서 키로 다른 비서 항목은 못 본다
         assert c.get("/api/muse-chat/pending?source=web", headers=gk).status_code == 403
     finally:
         monkeypatch.delenv("AGENTS_FILE")
@@ -131,7 +131,7 @@ def test_broken_registry_falls_back_to_defaults(tmp_path, monkeypatch):
 
     mod = importlib.reload(relay)
     try:
-        assert mod.AGENTS_FILE_ERROR and [a["id"] for a in mod.AGENTS] == ["web", "pickle", "grokbot", "claude"]
+        assert mod.AGENTS_FILE_ERROR and [a["id"] for a in mod.AGENTS] == ["web", "pickle", "grokbot", "claude", "gemini"]
     finally:
         monkeypatch.delenv("AGENTS_FILE")
         importlib.reload(relay)
