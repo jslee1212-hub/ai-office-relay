@@ -878,14 +878,26 @@ def agent_configured(source: str) -> bool:
     return bool(_env("RELAY_SHARED_KEY")) and source in LEGACY_KEY_SOURCES
 
 
-def stall_seconds(source: str) -> int:
-    """회의 차례가 이 시간 넘게 답이 없으면 건너뛴다. poll 형은 주기×2 + 5분, 깨우는 형은 15분(10분 뒤부터 사람이 '다시 깨우기' 가능)."""
+def stall_seconds(source: str, picked: bool = False) -> int:
+    """[2판 2026-12-14] 회의 차례를 건너뛰기까지 기다리는 시간(초).
+    - 아직 안 읽음: 확인 주기형은 주기 + 90초(뮤즈 2분 30초, 피클 6분 30초), 깨우는 형은 5분(MEETING_PICKUP_SECONDS).
+    - 읽은 뒤(비서가 pending 으로 가져감): 그때부터 5분(MEETING_WORK_SECONDS) 안에 답해야 한다.
+    재성님은 언제든 '지금 넘기기'로 바로 넘길 수 있다."""
     agent = AGENT_BY_ID.get(source, {})
     if agent.get("stall_sec"):
         return max(60, int(agent["stall_sec"]))
+    if picked:
+        return _int_env("MEETING_WORK_SECONDS", 300, 60, 3600)
     if agent.get("wake", "poll") == "poll":
-        return int(agent.get("poll_sec") or 300) * 2 + 300
-    return _int_env("MEETING_STALL_SECONDS", 900, 60, 7200)
+        return int(agent.get("poll_sec") or 300) + 90
+    return _int_env("MEETING_PICKUP_SECONDS", 300, 60, 3600)
+
+
+def stall_ref(item: dict[str, Any]) -> tuple[str, bool]:
+    """건너뛰기 시간을 재는 기준 시각과 읽음 여부."""
+    if item.get("picked_at"):
+        return item["picked_at"], True
+    return item.get("last_wake_at") or item["created_at"], False
 
 
 def est_turn_seconds(source: str) -> int:
@@ -1310,8 +1322,9 @@ def create_app() -> FastAPI:
             return start_summary(m, meetings, items, reason)
         return [create_turn(m, items, next_speaker(m), "turn")]
 
-    def close_turn(m: dict[str, Any], item: dict[str, Any], kind: str, note: str) -> None:
-        """답 없이 차례를 닫는다(skip=멈춤 건너뛰기, fail=처리 실패, cancel=사람이 마무리·멈춤)."""
+    def close_turn(m: dict[str, Any], item: dict[str, Any], kind: str, note: str, by_user: bool = False) -> None:
+        """답 없이 차례를 닫는다(skip=멈춤 건너뛰기, fail=처리 실패, cancel=사람이 마무리·멈춤·지목 전환).
+        by_user=True(재성님이 '지금 넘기기')면 턴은 쓰지만 '응답 없음' 횟수에는 넣지 않는다."""
         item["status"] = "done"
         item["reply"] = note
         item["replied_at"] = now_iso()
@@ -1325,6 +1338,8 @@ def create_app() -> FastAPI:
         if item.get("meeting_role") == "turn":
             m["turn_count"] += 1
             m["last_speaker"] = src
+        if by_user:
+            return
         skips = m.setdefault("skips", {})
         skips[src] = int(skips.get(src, 0)) + 1
         if skips[src] >= meeting_skip_limit() and src not in m.setdefault("removed", []):
@@ -1340,8 +1355,8 @@ def create_app() -> FastAPI:
                     changed = True
                     wakes += advance(m, meetings, items)
                 continue
-            ref = cur.get("last_wake_at") or cur["created_at"]
-            if age_seconds(ref) < stall_seconds(cur["source"]):
+            ref, picked = stall_ref(cur)
+            if age_seconds(ref) < stall_seconds(cur["source"], picked):
                 continue
             close_turn(m, cur, "skip", "[건너뜀] 응답 없음")
             changed = True
@@ -1393,14 +1408,16 @@ def create_app() -> FastAPI:
         view = dict(m)
         cur = find_item(items, m.get("current_item_id"))
         if cur is not None and cur["status"] == "pending":
-            ref = cur.get("last_wake_at") or cur["created_at"]
+            ref, picked = stall_ref(cur)
             view["current"] = {
                 "item_id": cur["id"],
                 "speaker": cur["source"],
                 "role": cur.get("meeting_role"),
                 "since": ref,
+                "picked": picked,
                 "waiting_sec": int(age_seconds(ref)),
-                "skip_after_sec": stall_seconds(cur["source"]),
+                "total_sec": int(age_seconds(cur["created_at"])),
+                "skip_after_sec": stall_seconds(cur["source"], picked),
                 "can_rewake": cur["source"] in WAKERS,
             }
         else:
@@ -1597,7 +1614,15 @@ def create_app() -> FastAPI:
         wanted = scoped(principal, source)
         wake_all(tick())
         with store.lock:
-            items = [i for i in store.load() if i["status"] == "pending" and i["source"] in wanted]
+            all_items = store.load()
+            items = [i for i in all_items if i["status"] == "pending" and i["source"] in wanted]
+            # [2판] 회의 차례를 비서가 처음 가져간 시각 = '읽음'. 이때부터 답 쓰는 시간(5분)을 잰다.
+            fresh = [i for i in items if i.get("meeting_v2") and not i.get("picked_at")]
+            if fresh:
+                stamp = now_iso()
+                for i in fresh:
+                    i["picked_at"] = stamp
+                store.save(all_items)
         items.sort(key=lambda i: i["created_at"])
         return {"count": len(items), "items": items}
 
@@ -1935,9 +1960,30 @@ def create_app() -> FastAPI:
                 raise HTTPException(409, "meeting already ended")
             add_utterance(m, "jason", "human", body.text)
             mention = find_mention(m, body.text, "jason")
-            if mention:
-                m["next_override"] = mention
+            if not mention:
+                return []
+            m["next_override"] = mention
+            # [2판] 토론 차례가 다른 비서에게 가 있으면 그 차례를 거두고 지목한 비서에게 바로 넘긴다(턴 안 씀).
+            cur = find_item(items, m.get("current_item_id"))
+            if (m["status"] == "running" and cur is not None and cur["status"] == "pending"
+                    and cur.get("meeting_role") == "turn" and cur["source"] != mention):
+                close_turn(m, cur, "cancel", "[거둠] 재성님이 다른 비서를 지목")
+                add_utterance(m, cur["source"], "handoff", f"재성님 지목으로 {agent_short(mention)}에게 차례가 넘어감")
+                m["last_speaker"] = cur["source"]
+                return advance(m, meetings, items)
             return []
+
+        return meeting_action(meeting_id, fn)
+
+    @app.post("/api/meetings/{meeting_id}/skip")
+    def skip_turn(meeting_id: str, _: Principal = Depends(require_session)) -> dict[str, Any]:
+        """[2판] 재성님이 지금 차례를 바로 넘긴다(턴은 쓰고, '응답 없음' 횟수에는 안 넣음)."""
+        def fn(m: dict[str, Any], meetings: list[dict[str, Any]], items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            cur = find_item(items, m.get("current_item_id"))
+            if m["status"] != "running" or cur is None or cur["status"] != "pending":
+                raise HTTPException(409, "no turn in progress")
+            close_turn(m, cur, "skip", "[넘김] 재성님이 다음 차례로 넘김", by_user=True)
+            return advance(m, meetings, items)
 
         return meeting_action(meeting_id, fn)
 

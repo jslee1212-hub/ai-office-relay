@@ -264,9 +264,57 @@ def test_stop_ends_without_card(client, owner, woken):
 def test_say_adds_human_line_and_mention(client, owner, woken):
     m = start(client, owner, ["web", "pickle", "claude"], turns=6)
     client.post(f"/api/meetings/{m['id']}/say", json={"text": "예산 얘기는 빼고 @피클 먼저"}, headers=owner)
-    answer(client, "web", "알겠습니다")
+    # [2판] 지목하면 뮤즈 차례를 거두고 피클에게 바로 넘긴다(턴 안 씀)
+    assert pend(client, "web") == []
     item = pend(client, "pickle")[0]
     assert "재성님: 예산 얘기는 빼고 @피클 먼저" in item["message"]
+    cur = meeting(client, owner, m["id"])
+    assert cur["turn_count"] == 0 and cur["current"]["speaker"] == "pickle"
+    assert any(u["kind"] == "handoff" for u in cur["utterances"]) and cur.get("skips", {}).get("web", 0) == 0
+    answer(client, "pickle", "피클 의견")
+    assert meeting(client, owner, m["id"])["current"]["speaker"] == "claude"
+
+
+def test_say_without_mention_keeps_current_turn(client, owner, woken):
+    m = start(client, owner, ["web", "pickle"], turns=4)
+    client.post(f"/api/meetings/{m['id']}/say", json={"text": "참고로 지난달 자료도 보세요"}, headers=owner)
+    assert len(pend(client, "web")) == 1
+    client.post(f"/api/meetings/{m['id']}/say", json={"text": "@뮤즈 계속"}, headers=owner)
+    assert len(pend(client, "web")) == 1  # 지금 차례인 비서를 지목하면 그대로
+
+
+def test_user_skip_moves_on_without_counting_as_no_response(client, owner, woken):
+    m = start(client, owner, ["web", "grokbot", "claude"], turns=4)
+    res = client.post(f"/api/meetings/{m['id']}/skip", headers=owner)
+    assert res.status_code == 200
+    cur = res.json()["meeting"]
+    assert cur["current"]["speaker"] == "grokbot" and cur["turn_count"] == 1
+    assert cur.get("skips", {}).get("web", 0) == 0 and "web" not in cur.get("removed", [])
+    assert woken[-1][0] == "grokbot"
+    client.post(f"/api/meetings/{m['id']}/stop", headers=owner)
+    assert client.post(f"/api/meetings/{m['id']}/skip", headers=owner).status_code == 409
+    assert client.post(f"/api/meetings/{m['id']}/skip", headers=H["web"]).status_code == 401
+
+
+def test_pickup_marks_turn_read_and_gives_work_time(env, client, owner, woken):
+    m = start(client, owner, ["web", "pickle"], turns=4)
+    view = meeting(client, owner, m["id"])["current"]
+    assert view["picked"] is False and view["skip_after_sec"] == 150  # 뮤즈: 주기 60 + 90
+    pend(client, "web")  # 뮤즈가 가져감 = 읽음
+    view = meeting(client, owner, m["id"])["current"]
+    assert view["picked"] is True and view["skip_after_sec"] == 300
+    _age_current(env, client, owner, m["id"], 200)  # 읽은 지 200초: 아직 쓰는 중
+    assert meeting(client, owner, m["id"])["current"]["speaker"] == "web"
+    _age_current(env, client, owner, m["id"], 301)
+    assert meeting(client, owner, m["id"])["current"]["speaker"] == "pickle"
+
+
+def test_unread_muse_turn_skips_after_150s(env, client, owner, woken):
+    m = start(client, owner, ["web", "pickle"], turns=4)
+    _age_current(env, client, owner, m["id"], 140)
+    assert meeting(client, owner, m["id"])["current"]["speaker"] == "web"
+    _age_current(env, client, owner, m["id"], 151)
+    assert meeting(client, owner, m["id"])["current"]["speaker"] == "pickle"
 
 
 def test_one_running_meeting_others_queue(client, owner, woken):
@@ -289,6 +337,8 @@ def _age_current(env, client, owner, mid, seconds):
             i["created_at"] = old
             if i.get("last_wake_at"):
                 i["last_wake_at"] = old
+            if i.get("picked_at"):
+                i["picked_at"] = old
     open(env / "state.json", "w", encoding="utf-8").write(json.dumps(state, ensure_ascii=False))
 
 
@@ -296,12 +346,12 @@ def test_stalled_turn_is_skipped_then_removed(env, client, owner, woken):
     m = start(client, owner, ["web", "claude", "pickle"], turns=12)
     answer(client, "web", "의견")
     assert meeting(client, owner, m["id"])["current"]["speaker"] == "claude"
-    _age_current(env, client, owner, m["id"], 901)
+    _age_current(env, client, owner, m["id"], 301)
     cur = meeting(client, owner, m["id"])  # 조회가 멈춤 확인을 돌린다
     assert cur["current"]["speaker"] == "pickle" and cur["skips"]["claude"] == 1
     answer(client, "pickle", "피클")
     answer(client, "web", "뮤즈")
-    _age_current(env, client, owner, m["id"], 901)
+    _age_current(env, client, owner, m["id"], 301)
     cur = meeting(client, owner, m["id"])
     assert "claude" in cur["removed"] and cur["current"]["speaker"] == "pickle"
     assert any(u["kind"] == "removed" for u in cur["utterances"])
@@ -309,15 +359,15 @@ def test_stalled_turn_is_skipped_then_removed(env, client, owner, woken):
 
 def test_poll_agent_gets_longer_grace(env, client, owner, woken):
     m = start(client, owner, ["pickle", "web"], turns=4)
-    _age_current(env, client, owner, m["id"], 700)  # 피클은 300*2+300=900초
+    _age_current(env, client, owner, m["id"], 380)  # [2판] 피클은 안 읽으면 300+90=390초
     assert meeting(client, owner, m["id"])["current"]["speaker"] == "pickle"
-    _age_current(env, client, owner, m["id"], 901)
+    _age_current(env, client, owner, m["id"], 391)
     assert meeting(client, owner, m["id"])["current"]["speaker"] == "web"
 
 
 def test_agent_poll_also_advances_stalled_meeting(env, client, owner, woken):
     m = start(client, owner, ["claude", "web"], turns=4)
-    _age_current(env, client, owner, m["id"], 901)
+    _age_current(env, client, owner, m["id"], 301)
     # 화면을 안 열어도 뮤즈 폴링이 멈춤을 처리해 뮤즈 차례가 된다
     assert len(pend(client, "web")) == 1
 
