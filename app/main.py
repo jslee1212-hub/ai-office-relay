@@ -1017,6 +1017,8 @@ def attachment_parts_for_api(item: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 _SEARCH_PAUSED_UNTIL: dict[str, float] = {}
+API_NO_SEARCH_NOTE = ("\n- 이번 답은 Google 검색 없이 한다(검색 한도 초과). 날씨·시세·뉴스·일정 같은 최신 정보는 추측하지 말고 "
+                      "'지금은 검색을 쓸 수 없어 확인 못 함'이라고 답한다.")
 API_SEARCH_PAUSE_SECONDS = 3600
 
 
@@ -1046,8 +1048,9 @@ def gemini_generate(source: str, system: str, contents: list[dict[str, Any]]) ->
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 
     def post(with_search: bool) -> dict[str, Any]:
+        sys_text = system if with_search or not api_search_on(source) else system + API_NO_SEARCH_NOTE
         payload: dict[str, Any] = {
-            "systemInstruction": {"parts": [{"text": system}]},
+            "systemInstruction": {"parts": [{"text": sys_text}]},
             "contents": contents,
             "generationConfig": {"maxOutputTokens": 8192, "temperature": 0.7},
         }

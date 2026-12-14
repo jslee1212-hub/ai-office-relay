@@ -272,7 +272,10 @@ def test_search_quota_429_falls_back_and_pauses_search(monkeypatch, env, keyed):
     relay._SEARCH_PAUSED_UNTIL.clear()
     assert relay.gemini_generate("gemini", "s", []) == "ok"
     assert len(seen) == 2 and "tools" not in seen[1]
+    assert "검색 없이" in seen[1]["systemInstruction"]["parts"][0]["text"]
+    assert "검색 없이" not in seen[0]["systemInstruction"]["parts"][0]["text"]
     assert relay.gemini_generate("gemini", "s", []) == "ok"  # 한 시간 동안은 검색 없이 바로
+    assert "검색 없이" in seen[2]["systemInstruction"]["parts"][0]["text"]
     assert len(seen) == 3 and "tools" not in seen[2]
     relay._SEARCH_PAUSED_UNTIL.clear()
 
@@ -310,3 +313,4 @@ def test_search_can_be_turned_off(monkeypatch, env, keyed):
     monkeypatch.setenv("GEMINI_SEARCH", "off")
     relay.gemini_generate("gemini", "s", [])
     assert "tools" not in seen[0]
+    assert seen[0]["systemInstruction"]["parts"][0]["text"] == "s"
