@@ -190,3 +190,92 @@ def test_gemini_request_shape(monkeypatch, env, keyed):
     monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=0: Resp({"candidates": [{"finishReason": "SAFETY"}]}))
     with pytest.raises(RuntimeError, match="SAFETY"):
         relay.gemini_generate("gemini", "s", [])
+
+
+# ---- 4판: 호칭·현재 시각·Google 검색 연결 ----
+
+class _Resp:
+    def __init__(self, payload):
+        self.payload = payload
+
+    def read(self):
+        return json.dumps(self.payload).encode()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+def test_system_prompt_calls_jason_and_has_now(env):
+    text = relay.api_system_prompt("gemini")
+    assert "제이슨" in text and "재성님" not in text
+    assert "{now}" not in text and "한국 시간" in text
+    assert relay.now_kst_text()[:4].isdigit()
+
+
+def test_search_tool_sent_and_sources_appended(monkeypatch, env, keyed):
+    seen = []
+
+    def fake_urlopen(req, timeout=0):
+        seen.append(json.loads(req.data))
+        return _Resp({"candidates": [{
+            "content": {"parts": [{"text": "내일 서울은 맑음, 최저 -3도입니다."}]},
+            "groundingMetadata": {"groundingChunks": [
+                {"web": {"uri": "https://vertexaisearch.example/r1", "title": "weather.go.kr"}},
+                {"web": {"uri": "https://vertexaisearch.example/r2", "title": "weather.go.kr"}},
+                {"web": {"uri": "javascript:alert(1)", "title": "bad"}},
+                {"web": {"uri": "https://vertexaisearch.example/r3", "title": "naver.com"}}]}}]})
+
+    import urllib.request
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    out = relay.gemini_generate("gemini", "s", [{"role": "user", "parts": [{"text": "내일 날씨"}]}])
+    assert seen[0]["tools"] == [{"google_search": {}}]
+    assert out.endswith("출처(Google 검색): weather.go.kr · naver.com")
+    assert "bad" not in out and len(seen) == 1
+
+
+def test_search_rejected_400_retries_once_without_tools(monkeypatch, env, keyed):
+    import io
+    import urllib.error
+    import urllib.request
+    seen = []
+
+    def fake_urlopen(req, timeout=0):
+        body = json.loads(req.data)
+        seen.append(body)
+        if "tools" in body:
+            raise urllib.error.HTTPError(req.full_url, 400, "Bad Request", {}, io.BytesIO(b"{}"))
+        return _Resp({"candidates": [{"content": {"parts": [{"text": "검색 없이 답"}]}}]})
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    assert relay.gemini_generate("gemini", "s", []) == "검색 없이 답"
+    assert len(seen) == 2 and "tools" not in seen[1]
+
+
+def test_other_http_errors_do_not_retry(monkeypatch, env, keyed):
+    import io
+    import urllib.error
+    import urllib.request
+    calls = []
+
+    def fake_urlopen(req, timeout=0):
+        calls.append(1)
+        raise urllib.error.HTTPError(req.full_url, 429, "Too Many Requests", {}, io.BytesIO(b"{}"))
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    with pytest.raises(urllib.error.HTTPError):
+        relay.gemini_generate("gemini", "s", [])
+    assert len(calls) == 1
+
+
+def test_search_can_be_turned_off(monkeypatch, env, keyed):
+    import urllib.request
+    seen = []
+    monkeypatch.setattr(urllib.request, "urlopen",
+                        lambda req, timeout=0: (seen.append(json.loads(req.data)),
+                                                _Resp({"candidates": [{"content": {"parts": [{"text": "x"}]}}]}))[1])
+    monkeypatch.setenv("GEMINI_SEARCH", "off")
+    relay.gemini_generate("gemini", "s", [])
+    assert "tools" not in seen[0]
