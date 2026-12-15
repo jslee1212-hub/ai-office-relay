@@ -114,3 +114,12 @@ def test_status_for_chief(client):
     body = client.get("/api/muse-chat/watch/status", headers=H["claude"]).json()
     assert body["states"]["host:home"]["state"] == "up"
     assert client.get("/api/muse-chat/watch/status", headers=WH["home"]).status_code == 403
+
+
+def test_watch_key_by_sha256_fingerprint(client, monkeypatch):
+    import hashlib
+
+    monkeypatch.delenv("WATCH_OFFICE2_API_KEY")
+    monkeypatch.setenv("WATCH_OFFICE2_KEY_SHA256", hashlib.sha256(OFF2.encode()).hexdigest().upper())
+    assert client.post(CHK, headers=WH["office2"]).json()["host"] == "office2"
+    assert client.post(CHK, headers={"X-API-Key": "wrong-key-0123456789"}).status_code == 401

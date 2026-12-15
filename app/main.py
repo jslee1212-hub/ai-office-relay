@@ -467,9 +467,13 @@ def key_principal(x_api_key: Optional[str]) -> Optional[Principal]:
         if value and hmac.compare_digest(given, value.encode()) and found is None:
             found = Principal("key", name, sources)
     if found is None:  # [상시 점검] PC 점검 키: 다른 항목·대장은 못 보고 /watch/check 만 부른다
+        digest = hashlib.sha256(given).hexdigest()
         for host in watch_mod.HOSTS:
             value = _env(watch_mod.watch_key_env(host))
-            if value and hmac.compare_digest(given, value.encode()):
+            # 키 대신 지문(SHA-256 16진수)만 둘 수도 있다: 키 값을 PC 밖으로 옮기지 않으려고.
+            hashed = (_env(watch_mod.watch_key_env(host).replace("_API_KEY", "_KEY_SHA256")) or "").strip().lower()
+            if (value and hmac.compare_digest(given, value.encode())) or (
+                    hashed and hmac.compare_digest(digest, hashed)):
                 found = Principal("watch", f"watch:{host}", ())
     legacy = _env("RELAY_SHARED_KEY")
     if found is None and legacy and hmac.compare_digest(given, legacy.encode()):
