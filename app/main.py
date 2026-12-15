@@ -24,6 +24,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 from app import ledger as ledger_mod
+from app import watch as watch_mod
 
 # ---------------------------------------------------------------- 비서 명부 (2026-12-14, 2단계)
 # 비서 이름·깨우는 방식은 저장소의 agents.json 한 곳에서 읽는다(비밀값 없음). 키·주소는 이름 규칙으로 환경변수에서 찾는다:
@@ -148,6 +149,7 @@ KEY_SCOPES = {
     for a in AGENTS
     if a.get("wake") != "api"  # [3판] API형은 밖에서 릴레이를 부르지 않으므로 릴레이 키가 없다
 }
+HOSTS_LABEL = {"home": "집방", "office2": "사무실2"}
 # [2단계 비서실장 2026-12-14] 명부에서 "chief": true 인 비서의 키는 비서실장 API(/api/muse-chat/chief/*)를 쓸 수 있다.
 CHIEF_KEY_NAMES = frozenset(str(a.get("key_name") or a["id"]) for a in AGENTS if a.get("chief") and a.get("wake") != "api")
 CHIEF_TAG = "[비서실장 배정 · 제이슨 승인 아님]"
@@ -464,6 +466,11 @@ def key_principal(x_api_key: Optional[str]) -> Optional[Principal]:
         value = _env(env_name)
         if value and hmac.compare_digest(given, value.encode()) and found is None:
             found = Principal("key", name, sources)
+    if found is None:  # [상시 점검] PC 점검 키: 다른 항목·대장은 못 보고 /watch/check 만 부른다
+        for host in watch_mod.HOSTS:
+            value = _env(watch_mod.watch_key_env(host))
+            if value and hmac.compare_digest(given, value.encode()):
+                found = Principal("watch", f"watch:{host}", ())
     legacy = _env("RELAY_SHARED_KEY")
     if found is None and legacy and hmac.compare_digest(given, legacy.encode()):
         found = Principal("key", "legacy", LEGACY_KEY_SOURCES)
@@ -1403,6 +1410,11 @@ class LedgerUpdateBody(BaseModel):
     link_meeting_id: Optional[str] = Field(default=None, max_length=64)
 
 
+class WatchCheckBody(BaseModel):
+    relay_fail_since: Optional[str] = Field(default=None, max_length=40)  # PC 가 릴레이에 못 닿았던 첫 시각
+    relay_fail_count: int = Field(default=0, ge=0, le=100000)
+
+
 class ChiefAckBody(BaseModel):
     meeting_ids: Optional[list[str]] = Field(default=None, max_length=100)
     item_ids: Optional[list[str]] = Field(default=None, max_length=100)
@@ -1414,6 +1426,8 @@ def create_app() -> FastAPI:
     store = Store()
     # [3단계] 업무 대장(원본 DB). 시험·로컬은 파일.
     ledger = ledger_mod.make_ledger(os.path.join(data_dir(), "ai_office_ledger.json"))
+    # [상시 점검] 신호 시각은 메모리(재시작하면 'unknown' 으로 다시 시작), 열린 점검 일은 대장(DB)에서 한 번 읽어 둔다.
+    watch_state: dict[str, Any] = {"beats": {}, "polls": {}, "open": None, "lock": threading.Lock()}
     # [2단계] 회의 기록은 따로 저장(항목이 정리돼도 회의록·결론 카드는 남는다). 같은 잠금을 쓴다.
     mstore = Store(
         path_fn=meetings_file_path, gist_file=MEETING_GIST_FILE, prune_fn=prune_meetings, missing_ok=True, lock=store.lock
@@ -1913,6 +1927,8 @@ def create_app() -> FastAPI:
     @app.get("/api/muse-chat/pending")
     def pending(source: Optional[str] = None, principal: Principal = Depends(require_key)) -> dict[str, Any]:
         wanted = scoped(principal, source)
+        for src in wanted:  # [상시 점검] 확인 주기형 비서가 마지막으로 확인한 시각
+            watch_state["polls"][src] = now_iso()
         wake_all(tick())
         with store.lock:
             all_items = store.load()
@@ -2610,12 +2626,105 @@ def create_app() -> FastAPI:
                 raise HTTPException(409, "완료로 바꾸려면 확인한 근거(evidence)가 먼저 필요합니다")
             ledger_mod.record(task, by, "status", task["status"], body.status)
             task["status"] = body.status
+        if isinstance(task.get("watch"), dict) and watch_state["open"] is not None:
+            target = task["watch"].get("target")
+            if task["status"] in ledger_mod.OPEN_STATUSES:
+                watch_state["open"][target] = task
+            elif watch_state["open"].get(target, {}).get("id") == task["id"]:
+                watch_state["open"].pop(target, None)  # 사람이 닫으면 다음 끊김 때 새로 연다
         if body.link_item_id or body.link_meeting_id:
             link_task(task, by, item_id=body.link_item_id, meeting_id=body.link_meeting_id)
         else:
             task["updated_at"] = ledger_mod.now_iso()
             ledger_call(lambda: ledger.put(task))
         return {"ok": True, "task": task}
+
+    # --- [상시 점검 2026-12-15] 사무실2·집방 PowerShell 이 10분마다 부른다(AI 호출 없음)
+    def require_watch(x_api_key: Optional[str] = Header(default=None)) -> Principal:
+        principal = key_principal(x_api_key)
+        if principal is None:
+            raise HTTPException(401, "invalid api key")
+        if principal.kind != "watch":
+            raise HTTPException(403, "watch only")
+        return principal
+
+    def watched_agents() -> list[str]:
+        raw = os.environ.get("WATCH_AGENTS", "agy")
+        return [a.strip() for a in raw.split(",") if a.strip() in AGENT_BY_ID and agent_enabled(a.strip())]
+
+    def open_watch_tasks() -> dict[str, dict[str, Any]]:
+        if watch_state["open"] is None:
+            tasks = ledger_call(ledger.all)
+            watch_state["open"] = {
+                t["watch"]["target"]: t for t in tasks
+                if isinstance(t.get("watch"), dict) and t["status"] in ledger_mod.OPEN_STATUSES
+            }
+        return watch_state["open"]
+
+    def kst_hm(iso: Optional[str]) -> str:
+        try:
+            return datetime.fromisoformat(str(iso)).astimezone(KST).strftime("%m/%d %H:%M")
+        except ValueError:
+            return "?"
+
+    @app.post("/api/muse-chat/watch/check")
+    def watch_check(body: Optional[WatchCheckBody] = None, principal: Principal = Depends(require_watch)) -> dict[str, Any]:
+        host = principal.name.split(":", 1)[1]
+        body = body or WatchCheckBody()
+        with watch_state["lock"]:
+            watch_state["beats"][host] = now_iso()
+            with store.lock:
+                items = store.load()
+            states = watch_mod.evaluate(watch_state["beats"], watch_state["polls"], items, watched_agents())
+            opened = open_watch_tasks()
+            changes = []
+            for target, st in states.items():
+                task = opened.get(target)
+                if st["state"] == "down" and task is None:
+                    since = st.get("last") or now_iso()
+                    if st.get("detail"):
+                        detail = st["detail"]
+                    elif st.get("last"):
+                        detail = f"마지막 신호 {kst_hm(st['last'])} KST"
+                    else:
+                        detail = ""
+                    new = ledger_call(lambda: ledger.create(lambda tid: ledger_mod.new_task(
+                        tid, f"[점검] {st['label']} 끊김", detail, "chief", None, None, "watch")))
+                    new["watch"] = {"target": target, "since": since, "seen_by": host}
+                    ledger_call(lambda: ledger.put(new))
+                    opened[target] = new
+                    changes.append({"target": target, "change": "down", "task_id": new["id"]})
+                elif st["state"] == "up" and task is not None:
+                    ev = (f"{kst_hm(now_iso())} KST · 확인 주체 릴레이 상시 점검({HOSTS_LABEL.get(host, host)}) · "
+                          f"조건 '신호 다시 들어옴' 충족 · 근거 /watch/check 신호 {kst_hm(st.get('last'))} · 남은 미확인 원인")
+                    task.setdefault("evidence", []).append({"at": ledger_mod.now_iso(), "by": "watch", "text": ev})
+                    ledger_mod.record(task, "watch", "status", task["status"], "done")
+                    task["status"] = "done"
+                    ledger_call(lambda: ledger.put(task))
+                    opened.pop(target, None)
+                    changes.append({"target": target, "change": "up", "task_id": task["id"]})
+            if body.relay_fail_since and body.relay_fail_count > 0:
+                # 릴레이에 못 닿았던 동안은 기록할 곳이 없었으므로, 닿은 지금 끝난 일로 한 건만 남긴다.
+                rec = ledger_call(lambda: ledger.create(lambda tid: ledger_mod.new_task(
+                    tid, "[점검] 릴레이 응답 없음(복구됨)",
+                    f"{HOSTS_LABEL.get(host, host)}에서 {kst_hm(body.relay_fail_since)}부터 {body.relay_fail_count}회 실패, "
+                    f"{kst_hm(now_iso())} 복구", "chief", None, None, "watch")))
+                rec["watch"] = {"target": "relay", "since": body.relay_fail_since, "seen_by": host}
+                rec["evidence"] = [{"at": ledger_mod.now_iso(), "by": "watch",
+                                    "text": f"{kst_hm(now_iso())} KST · 확인 주체 {HOSTS_LABEL.get(host, host)} 점검 · 릴레이 다시 응답 · 남은 미확인 원인"}]
+                ledger_mod.record(rec, "watch", "status", "todo", "done")
+                rec["status"] = "done"
+                ledger_call(lambda: ledger.put(rec))
+                changes.append({"target": "relay", "change": "recorded", "task_id": rec["id"]})
+        return {"ok": True, "host": host, "changes": changes,
+                "states": {k: v["state"] for k, v in states.items()}}
+
+    @app.get("/api/muse-chat/watch/status")
+    def watch_status(_: Principal = Depends(require_chief)) -> dict[str, Any]:
+        with store.lock:
+            items = store.load()
+        states = watch_mod.evaluate(watch_state["beats"], watch_state["polls"], items, watched_agents())
+        return {"states": states, "open": sorted((watch_state["open"] or {}).keys())}
 
     @app.get("/api/muse-chat/replies")
     def replies(
