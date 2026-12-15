@@ -8,7 +8,8 @@ from app import watch as W
 from tests.test_meetings_20261214 import H, client, env, owner, pend  # noqa: F401
 
 HOME, OFF2 = "watch-home-key-0123456789", "watch-office2-key-0123456789"
-WH = {"home": {"X-API-Key": HOME}, "office2": {"X-API-Key": OFF2}}
+OFFICE = "watch-office-key-0123456789"
+WH = {"home": {"X-API-Key": HOME}, "office2": {"X-API-Key": OFF2}, "office": {"X-API-Key": OFFICE}}
 CHK = "/api/muse-chat/watch/check"
 LG = "/api/muse-chat/ledger"
 
@@ -18,6 +19,7 @@ def keys(monkeypatch):
     monkeypatch.delenv("DATABASE_URL", raising=False)
     monkeypatch.setenv("WATCH_HOME_API_KEY", HOME)
     monkeypatch.setenv("WATCH_OFFICE2_API_KEY", OFF2)
+    monkeypatch.setenv("WATCH_OFFICE_API_KEY", OFFICE)
     monkeypatch.setenv("AGY_API_KEY", "agy-key-0123456789")
 
 
@@ -26,7 +28,7 @@ class Clock:
         self.t = datetime(2026, 12, 15, 3, 0, tzinfo=timezone.utc)
         monkeypatch.setattr(relay, "now_iso", lambda: self.t.isoformat(timespec="milliseconds"))
         real = W.evaluate
-        monkeypatch.setattr(W, "evaluate", lambda *a, **k: real(*a, now=self.t))
+        monkeypatch.setattr(W, "evaluate", lambda *a, **k: real(*a, **{**k, "now": self.t}))
 
     def add(self, minutes):
         self.t += timedelta(minutes=minutes)
@@ -123,3 +125,36 @@ def test_watch_key_by_sha256_fingerprint(client, monkeypatch):
     monkeypatch.setenv("WATCH_OFFICE2_KEY_SHA256", hashlib.sha256(OFF2.encode()).hexdigest().upper())
     assert client.post(CHK, headers=WH["office2"]).json()["host"] == "office2"
     assert client.post(CHK, headers={"X-API-Key": "wrong-key-0123456789"}).status_code == 401
+
+
+def test_login_expiry_warns_once_and_closes_on_renewal(client, owner, monkeypatch):
+    """[로그인 만료] 만료 7일 전에 1건 열고, 다시 로그인해 만료가 늘어나면 닫는다."""
+    clk = Clock(monkeypatch)
+    exp = (clk.t + timedelta(days=10)).isoformat()
+    r = client.post(CHK, headers=WH["home"], json={"login_expires_at": exp}).json()
+    assert r["states"]["login:home"] == "up" and r["changes"] == []
+    clk.add(60 * 24 * 4)  # 6일 남음 → 임박
+    r = client.post(CHK, headers=WH["home"], json={"login_expires_at": exp}).json()
+    assert [c["change"] for c in r["changes"]] == ["down"]
+    assert client.post(CHK, headers=WH["home"], json={"login_expires_at": exp}).json()["changes"] == []
+    t = watch_tasks(client, owner, "open")
+    assert len(t) == 1 and t[0]["title"].startswith("[점검] 집방 Claude 로그인 만료 임박") and "claude auth login" in t[0]["request"]
+    new_exp = (clk.t + timedelta(days=30)).isoformat()
+    r = client.post(CHK, headers=WH["home"], json={"login_expires_at": new_exp}).json()
+    assert [c["change"] for c in r["changes"]] == ["up"]
+    done = watch_tasks(client, owner)[0]
+    assert done["status"] == "done" and "로그인 갱신됨" in done["evidence"][0]["text"]
+
+
+def test_login_only_host_has_no_liveness_and_bad_dates_ignored(client, owner, monkeypatch):
+    clk = Clock(monkeypatch)
+    soon = (clk.t + timedelta(days=2)).isoformat()
+    r = client.post(CHK, headers=WH["office"], json={"login_expires_at": soon}).json()
+    assert "host:office" not in r["states"] and r["states"]["login:office"] == "down"
+    assert watch_tasks(client, owner, "open")[0]["title"].startswith("[점검] 사무실 Claude 로그인 만료 임박")
+    clk.add(60 * 24)  # 사무실 PC 가 꺼져 있어도 '끊김'은 열지 않는다
+    client.post(CHK, headers=WH["home"])
+    assert [t["watch"]["target"] for t in watch_tasks(client, owner, "open")] == ["login:office"]
+    r = client.post(CHK, headers=WH["home"], json={"login_expires_at": "2027-01-07T20:13:55"}).json()  # 시간대 없음
+    assert "login:home" not in r["states"]
+    assert client.post(CHK, headers=WH["home"], json={"login_expires_at": "x" * 41}).status_code == 422

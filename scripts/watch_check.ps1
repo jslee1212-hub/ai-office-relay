@@ -2,7 +2,9 @@
 # AI 를 부르지 않는다. 릴레이 /api/muse-chat/watch/check 를 부르기만 하고(= 살아 있음 신호), 판단·기록은 릴레이가 한다.
 # 릴레이에 못 닿으면 실패 시각·횟수만 로컬에 두었다가, 다시 닿을 때 한 번에 알린다(업무 대장 1건).
 # 로그에는 시각·결과만(키 값 금지). 바뀐 것이 없으면 로그도 남기지 않는다.
-param([Parameter(Mandatory = $true)][ValidateSet('home', 'office2')][string]$Name)
+# [로그인 만료 2026-12-15] Claude 명령 로그인 만료일(refreshTokenExpiresAt)만 읽어 함께 보낸다. 토큰은 변수·로그에 남기지 않는다.
+#   office(사무실)·living(거실)은 늘 켜 두지 않는 PC 라 릴레이가 '끊김'은 보지 않고 로그인 만료만 본다.
+param([Parameter(Mandatory = $true)][ValidateSet('home', 'office2', 'office', 'living')][string]$Name)
 $ErrorActionPreference = 'Stop'
 $Relay = 'https://ai-office-relay-726w.onrender.com'
 $Dir = Join-Path $env:USERPROFILE '.ai-watch'
@@ -20,6 +22,14 @@ $fail = $null
 if (Test-Path $FailFile) { try { $fail = Get-Content $FailFile -Raw | ConvertFrom-Json } catch { $fail = $null } }
 $body = @{}
 if ($fail -and $fail.since) { $body.relay_fail_since = [string]$fail.since; $body.relay_fail_count = [int]$fail.count }
+$cred = Join-Path $env:USERPROFILE '.claude\.credentials.json'
+if (Test-Path $cred) {
+    try {
+        $m = [regex]::Match([IO.File]::ReadAllText($cred), '"refreshTokenExpiresAt"\s*:\s*(\d{12,14})')
+        if ($m.Success) { $body.login_expires_at = [DateTimeOffset]::FromUnixTimeMilliseconds([int64]$m.Groups[1].Value).ToString("yyyy-MM-dd'T'HH:mm:sszzz") }
+        $m = $null
+    } catch { }
+}
 $json = $body | ConvertTo-Json -Compress
 if (-not $json -or $json -eq '') { $json = '{}' }
 
