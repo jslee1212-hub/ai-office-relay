@@ -23,7 +23,13 @@ if (Test-Path $FailFile) { try { $fail = Get-Content $FailFile -Raw | ConvertFro
 $body = @{}
 if ($fail -and $fail.since) { $body.relay_fail_since = [string]$fail.since; $body.relay_fail_count = [int]$fail.count }
 $cred = Join-Path $env:USERPROFILE '.claude\.credentials.json'
-if (Test-Path $cred) {
+# [1년 토큰 2026-12-16] claude setup-token 토큰을 사용자 환경변수 CLAUDE_CODE_OAUTH_TOKEN 에 넣은 PC 는 그 토큰이 우선이라,
+#   넣을 때 적어 둔 .ai-watch\token-expires(만료 시각 한 줄)를 보낸다. 토큰 값은 읽지 않고 '있는지'만 본다.
+$tokExp = Join-Path $Dir 'token-expires'
+$hasTok = [bool][Environment]::GetEnvironmentVariable('CLAUDE_CODE_OAUTH_TOKEN', 'User')
+if ($hasTok -and (Test-Path $tokExp)) {
+    $body.login_expires_at = (Get-Content $tokExp -Raw).Trim()
+} elseif (Test-Path $cred) {
     try {
         $m = [regex]::Match([IO.File]::ReadAllText($cred), '"refreshTokenExpiresAt"\s*:\s*(\d{12,14})')
         if ($m.Success) { $body.login_expires_at = [DateTimeOffset]::FromUnixTimeMilliseconds([int64]$m.Groups[1].Value).ToString("yyyy-MM-dd'T'HH:mm:sszzz") }
