@@ -54,5 +54,12 @@ def test_no_grokbot_hours_and_auth(client, monkeypatch):
     r = client.post(LK, json={}, headers=WH)
     assert r.status_code == 200
     assert client.post(LK, json={}).status_code == 401
-    assert client.post(LK, json={"phone": "fold8"}, headers=H["claude"]).status_code == 404
+    assert client.post(LK, json={"phone": "flip"}, headers=H["claude"]).status_code == 404
     assert client.post(LK, json={"ttl_sec": 9999}, headers=H["claude"]).status_code == 422
+
+
+def test_fold8_lock_separate(client, monkeypatch):
+    Clock(monkeypatch, hour_kst=10)
+    assert client.post(LK, json={"phone": "fold8"}, headers=H["claude"]).status_code == 200
+    assert client.post(LK, json={}, headers=WH).status_code == 200  # 폴드6은 따로
+    assert client.post(LK, json={"phone": "fold8"}, headers=WH).status_code == 409

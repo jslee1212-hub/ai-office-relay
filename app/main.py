@@ -2754,7 +2754,7 @@ def create_app() -> FastAPI:
     # --- [폰 잠금 2026-12-17] 폴드6 하나를 여러 AI(클로드 사령탑·그록봇·피클·뮤즈)가 같이 쓰므로,
     #     만지기 전에 잠금을 잡고 끝나면 푼다. 메모리에만 두고(재배포 때 비워짐) 최대 10분이면 저절로 풀린다.
     #     07~09시는 그록봇 폰 시간이라 그록봇 키·제이슨 로그인 말고는 잡을 수 없다.
-    PHONES = {"fold6"}
+    PHONES = {"fold6", "fold8"}  # 12/17 제이슨: 뮤즈·피클도 폴드8 사용(시킬 때만)
     phone_locks: dict[str, dict[str, Any]] = {}
     phone_guard = threading.Lock()
 
