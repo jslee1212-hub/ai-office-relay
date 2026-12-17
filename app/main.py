@@ -1414,6 +1414,16 @@ class LedgerUpdateBody(BaseModel):
     link_meeting_id: Optional[str] = Field(default=None, max_length=64)
 
 
+class PhoneLockBody(BaseModel):
+    phone: str = "fold6"
+    purpose: str = Field(default="", max_length=200)
+    ttl_sec: int = Field(default=180, ge=10, le=600)  # 최대 10분
+
+
+class PhoneUnlockBody(BaseModel):
+    phone: str = "fold6"
+
+
 class WatchCheckBody(BaseModel):
     relay_fail_since: Optional[str] = Field(default=None, max_length=40)  # PC 가 릴레이에 못 닿았던 첫 시각
     relay_fail_count: int = Field(default=0, ge=0, le=100000)
@@ -2740,6 +2750,64 @@ def create_app() -> FastAPI:
         states = watch_mod.evaluate(watch_state["beats"], watch_state["polls"], items, watched_agents(),
                                     logins=watch_state["logins"])
         return {"states": states, "open": sorted((watch_state["open"] or {}).keys())}
+
+    # --- [폰 잠금 2026-12-17] 폴드6 하나를 여러 AI(클로드 사령탑·그록봇·피클·뮤즈)가 같이 쓰므로,
+    #     만지기 전에 잠금을 잡고 끝나면 푼다. 메모리에만 두고(재배포 때 비워짐) 최대 10분이면 저절로 풀린다.
+    #     07~09시는 그록봇 폰 시간이라 그록봇 키·제이슨 로그인 말고는 잡을 수 없다.
+    PHONES = {"fold6"}
+    phone_locks: dict[str, dict[str, Any]] = {}
+    phone_guard = threading.Lock()
+
+    def phone_now() -> datetime:
+        return datetime.fromisoformat(now_iso())
+
+    def phone_live(phone: str) -> Optional[dict[str, Any]]:
+        lock = phone_locks.get(phone)
+        if lock and datetime.fromisoformat(lock["expires_at"]) <= phone_now():
+            phone_locks.pop(phone, None)
+            return None
+        return lock
+
+    def phone_check(phone: str) -> str:
+        if phone not in PHONES:
+            raise HTTPException(404, "unknown phone")
+        return phone
+
+    @app.post("/api/muse-chat/phone/lock")
+    def phone_lock(body: PhoneLockBody, principal: Principal = Depends(require_any)) -> Any:
+        phone = phone_check(body.phone)
+        who = "jason" if principal.is_session else principal.name
+        now = phone_now()
+        if 7 <= now.astimezone(KST).hour < 9 and not (principal.is_session or who == "grokbot"):
+            return JSONResponse({"ok": False, "reason": "grokbot_hours", "detail": "07~09시는 그록봇 폰 시간"}, 409)
+        with phone_guard:
+            cur = phone_live(phone)
+            if cur and cur["owner"] != who:
+                return JSONResponse({"ok": False, "reason": "busy", "lock": cur}, 409)
+            lock = {"phone": phone, "owner": who, "purpose": body.purpose,
+                    "since": cur["since"] if cur else now.isoformat(timespec="seconds"),
+                    "expires_at": (now + timedelta(seconds=body.ttl_sec)).isoformat(timespec="seconds")}
+            phone_locks[phone] = lock
+        return {"ok": True, "lock": lock}
+
+    @app.post("/api/muse-chat/phone/unlock")
+    def phone_unlock(body: PhoneUnlockBody, principal: Principal = Depends(require_any)) -> Any:
+        phone = phone_check(body.phone)
+        who = "jason" if principal.is_session else principal.name
+        with phone_guard:
+            cur = phone_live(phone)
+            if cur is None:
+                return {"ok": True, "released": False}
+            if cur["owner"] != who and not principal.is_session:
+                return JSONResponse({"ok": False, "reason": "not_owner", "lock": cur}, 409)
+            phone_locks.pop(phone, None)
+        return {"ok": True, "released": True}
+
+    @app.get("/api/muse-chat/phone/lock")
+    def phone_lock_status(phone: str = "fold6", _: Principal = Depends(require_any)) -> dict[str, Any]:
+        phone_check(phone)
+        with phone_guard:
+            return {"phone": phone, "lock": phone_live(phone)}
 
     @app.get("/api/muse-chat/replies")
     def replies(
