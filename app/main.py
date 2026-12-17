@@ -2778,8 +2778,6 @@ def create_app() -> FastAPI:
         phone = phone_check(body.phone)
         who = "jason" if principal.is_session else principal.name
         now = phone_now()
-        if 7 <= now.astimezone(KST).hour < 9 and not (principal.is_session or who == "grokbot"):
-            return JSONResponse({"ok": False, "reason": "grokbot_hours", "detail": "07~09시는 그록봇 폰 시간"}, 409)
         with phone_guard:
             cur = phone_live(phone)
             if cur and cur["owner"] != who:

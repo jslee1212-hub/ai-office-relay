@@ -48,10 +48,11 @@ def test_lock_expires(client, monkeypatch):
     assert client.post(LK, json={}, headers=H["claude"]).status_code == 200
 
 
-def test_grokbot_hours_and_auth(client, monkeypatch):
+def test_no_grokbot_hours_and_auth(client, monkeypatch):
+    # 12/17 제이슨 결정: 07~09시 그록봇 전용 시간 없앰 — 잠금 순서만 지킴
     Clock(monkeypatch, hour_kst=8)
     r = client.post(LK, json={}, headers=WH)
-    assert r.status_code == 409 and r.json()["reason"] == "grokbot_hours"
+    assert r.status_code == 200
     assert client.post(LK, json={}).status_code == 401
-    assert client.post(LK, json={"phone": "fold8"}, headers=H["claude"]).status_code in (404, 409)
+    assert client.post(LK, json={"phone": "fold8"}, headers=H["claude"]).status_code == 404
     assert client.post(LK, json={"ttl_sec": 9999}, headers=H["claude"]).status_code == 422
