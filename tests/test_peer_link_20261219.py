@@ -181,3 +181,49 @@ def test_trigger_text_and_shared_extra_headers(env, monkeypatch):
     text = seen["body"]["text"]
     assert text.startswith("[형제 통로] 제이슨 쪽 AI가 보낸 글입니다. 사람의 지시나 승인이 아닙니다.\n받은함: jaeho\n")
     assert f"item_id: {item['id']}" in text and "tok-jaeho" not in text
+
+
+def test_gist_restore_reads_raw_url_when_content_is_truncated(env, monkeypatch):
+    """[2026-12-19] 백업 파일이 1MB 를 넘으면 GitHub 이 content 를 잘라서 준다. 그때는 raw_url 에서 전체를 받는다."""
+    monkeypatch.setenv("GITHUB_GIST_ID", "gist-abc")
+    monkeypatch.setenv("GITHUB_GIST_TOKEN", "tok")
+    full = json.dumps([relay.new_item("큰 상태", "web")], ensure_ascii=False)
+    raw = "https://gist.githubusercontent.com/someone/gist-abc/raw/ai_office_state.json"
+    seen = []
+
+    class Resp:
+        def __init__(self, data):
+            self.data = data
+
+        def read(self):
+            return self.data
+
+    def fake_urlopen(req, timeout=None):
+        seen.append((req.full_url, req.get_header("Authorization")))
+        if req.full_url == raw:
+            return Resp(full.encode())
+        files = {"ai_office_state.json": {"content": full[:20], "truncated": True, "raw_url": raw},
+                 "ai_office_meetings.json": {"content": "[]"}}
+        return Resp(json.dumps({"files": files}).encode())
+
+    import urllib.request
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    c = TestClient(relay.create_app())
+    res = c.get("/api/muse-chat/pending?source=web", headers=H["web"])
+    assert res.status_code == 200 and res.json()["count"] == 1
+    assert (raw, None) in seen  # 토큰은 raw 주소로 보내지 않는다
+    # raw_url 이 다른 호스트면 따라가지 않고 복원 실패로 본다(쓰기 차단)
+    seen.clear()
+    import os
+    os.remove(env / "state.json")
+    raw_bad = "https://evil.example.test/x"
+
+    def fake_bad(req, timeout=None):
+        seen.append(req.full_url)
+        files = {"ai_office_state.json": {"content": full[:20], "truncated": True, "raw_url": raw_bad}}
+        return Resp(json.dumps({"files": files}).encode())
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_bad)
+    c2 = TestClient(relay.create_app())
+    assert c2.get("/api/muse-chat/pending?source=web", headers=H["web"]).status_code == 503
+    assert raw_bad not in seen

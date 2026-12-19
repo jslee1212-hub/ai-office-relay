@@ -784,7 +784,13 @@ class Store:
             files = data["files"]
             if self.gist_file not in files and self.missing_ok:
                 return []
-            content = files[self.gist_file]["content"]
+            entry = files[self.gist_file]
+            content = entry.get("content") or ""
+            raw_url = str(entry.get("raw_url") or "")
+            if entry.get("truncated") and raw_url.startswith("https://gist.githubusercontent.com/"):
+                # [2026-12-19] GitHub 은 약 1MB 가 넘는 파일의 content 를 잘라서 준다(truncated). 전체는 raw_url 에서 받는다.
+                # 비공개 Gist 의 raw_url 은 주소만으로 열리므로 토큰은 보내지 않는다.
+                content = urllib.request.urlopen(urllib.request.Request(raw_url), timeout=20).read().decode()  # noqa: S310
             items = json.loads(content)
             return items if isinstance(items, list) else None
         except Exception as exc:
