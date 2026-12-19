@@ -201,6 +201,45 @@ def peer_limit(sender: str, per: str) -> int:
     return PEER_PER_HOUR_DEFAULT if per == "HOUR" else PEER_PER_DAY_DEFAULT
 
 
+# [형제 통로 2026-12-19, 재호 요청] 받는 쪽이 정한 보호: 조용한 시간(KST)에는 깨우지 않고 쌓아 두었다가 끝나면 보내고,
+# 하루(KST) 깨우는 횟수를 묶는다. 명부의 "quiet_kst": ["21:30", "05:30"], "wake_per_day": 10 으로 정한다.
+PEER_CLOSE_WORDS = ("받음", "[받음]")  # 이 말로 닫으면 상대에게 답 글을 만들지 않는다(닫기만)
+
+
+def now_kst() -> datetime:
+    return datetime.now(KST)
+
+
+def _hhmm(value: Any) -> Optional[int]:
+    m = re.match(r"^([01]\d|2[0-3]):([0-5]\d)$", str(value))
+    return int(m.group(1)) * 60 + int(m.group(2)) if m else None
+
+
+def quiet_now(source: str) -> bool:
+    """지금이 이 비서의 조용한 시간인지. 설정이 없거나 잘못됐으면 False."""
+    span = AGENT_BY_ID.get(source, {}).get("quiet_kst")
+    if not (isinstance(span, list) and len(span) == 2):
+        return False
+    start, end = _hhmm(span[0]), _hhmm(span[1])
+    if start is None or end is None or start == end:
+        return False
+    t = now_kst()
+    cur = t.hour * 60 + t.minute
+    return (start <= cur < end) if start < end else (cur >= start or cur < end)
+
+
+def wake_day_limit(source: str) -> Optional[int]:
+    raw = os.environ.get(f"WAKE_{env_prefix(source)}_PER_DAY", "").strip()
+    if raw.isdigit():
+        return int(raw)
+    value = AGENT_BY_ID.get(source, {}).get("wake_per_day")
+    return int(value) if isinstance(value, int) and value >= 0 else None
+
+
+def wake_guarded(source: str) -> bool:
+    return bool(AGENT_BY_ID.get(source, {}).get("quiet_kst")) or wake_day_limit(source) is not None
+
+
 # 예전 공용 키(RELAY_SHARED_KEY)는 이전 기간에만 쓴다. 그록봇 항목은 다룰 수 없다.
 LEGACY_KEY_SOURCES = ("web", "agent-room", "pickle")
 REWAKE_MIN_SECONDS = 600  # 사람이 누르는 '다시 깨우기'는 항목당 10분에 한 번
@@ -1396,6 +1435,8 @@ class SendBody(BaseModel):
     # 어느 화면에서 보냈는지(directive=비서실 지시, chat=개별 대화). 없으면 예전과 같다.
     channel: Optional[Literal["directive", "chat"]] = None
     attachment_ids: Optional[list[str]] = Field(default=None, max_length=MAX_ATTACHMENTS_PER_MESSAGE)
+    # [형제 통로] 앞서 받은 글(item id)에 대한 답을 새 글로 보낼 때. 받는 쪽은 이 글을 '답'으로 보고 다시 답하지 않는다.
+    in_reply_to: Optional[str] = Field(default=None, pattern=r"^[0-9a-f]{32}$")
 
 
 class ReplyBody(BaseModel):
@@ -1633,6 +1674,47 @@ def create_app() -> FastAPI:
         today = datetime.now(KST).date().isoformat()
         if sum(1 for i in mine if kst_day(i["created_at"]) == today) >= peer_limit(sender, "DAY"):
             raise HTTPException(429, f"peer link daily limit: {peer_limit(sender, 'DAY')}")
+
+    held_state = {"maybe": True}  # 쌓아 둔 글이 있을 수 있음(재시작 뒤 한 번은 확인한다)
+
+    def wake_budget(items: list[dict[str, Any]], source: str) -> tuple[int, int]:
+        """오늘(KST) 이미 깨운 횟수와, 쌓여서 기다리는 글 수."""
+        today = now_kst().date().isoformat()
+        woken = sum(1 for i in items if i["source"] == source and i.get("woken_at") and kst_day(i["woken_at"]) == today)
+        held = sum(1 for i in items if i["source"] == source and i.get("held") and i["status"] == "pending")
+        return woken, held
+
+    def gate_wake(items: list[dict[str, Any]], item: dict[str, Any]) -> bool:
+        """store.lock 안에서 부른다. 지금 깨워도 되면 True(깨운 시각을 적음), 아니면 쌓아 두고 False."""
+        src = item["source"]
+        if not wake_guarded(src):
+            return True
+        limit = wake_day_limit(src)
+        woken, _ = wake_budget(items, src)
+        if quiet_now(src) or (limit is not None and woken >= limit):
+            item["held"] = True
+            held_state["maybe"] = True
+            return False
+        item.pop("held", None)
+        item["woken_at"] = now_kst().astimezone(timezone.utc).isoformat(timespec="milliseconds")
+        return True
+
+    def release_held() -> None:
+        """조용한 시간이 끝났거나 날이 바뀌었으면, 쌓아 둔 글을 오래된 것부터 깨운다(조회 요청이 올 때마다 확인)."""
+        if not held_state["maybe"]:
+            return
+        wakes: list[dict[str, Any]] = []
+        with store.lock:
+            items = store.load()
+            held = sorted((i for i in items if i.get("held") and i["status"] == "pending"), key=lambda i: i["created_at"])
+            for item in held:
+                if gate_wake(items, item):
+                    item["last_wake_at"] = item["woken_at"]
+                    wakes.append(dict(item))
+            if wakes:
+                store.save(items)
+            held_state["maybe"] = any(i.get("held") and i["status"] == "pending" for i in items)
+        wake_all(wakes)
 
     def check_item_scope(principal: Principal, item: dict[str, Any]) -> None:
         if item["source"] not in principal.sources:
@@ -1877,9 +1959,22 @@ def create_app() -> FastAPI:
         with store.lock:
             items = store.load()
             if peer_from is not None:
-                check_peer_rate(items, peer_from)
-                item = new_item(f"{peer_tag(peer_from)}\n{body.message}", target)
+                ref = None
+                if body.in_reply_to:
+                    # 내가 받은 글에 대한 답만 '답'으로 보낼 수 있다(먼저 보내는 글 수 제한을 피해 가지 못하게).
+                    ref = next((i for i in items if i["id"] == body.in_reply_to), None)
+                    if ref is None or ref["source"] != peer_from or ref.get("channel") != "peer" or ref.get("in_reply_to"):
+                        raise HTTPException(422, "in_reply_to must be a peer item you received")
+                else:
+                    check_peer_rate(items, peer_from)
+                    limit = wake_day_limit(target)
+                    if limit is not None and sum(wake_budget(items, target)) >= limit:
+                        # 받는 쪽이 정한 하루 호출 수를 다 썼다. 더 쌓지 않고 막는다.
+                        raise HTTPException(429, f"daily wake limit for {target}: {limit}")
+                item = new_item(f"{peer_tag(peer_from, answer=ref is not None)}\n{body.message}", target)
                 item["by"] = peer_from
+                if ref is not None:
+                    item["in_reply_to"] = ref["id"]
             elif body.meeting_turns >= 2:
                 item = new_item(
                     body.message,
@@ -1901,10 +1996,11 @@ def create_app() -> FastAPI:
             if item["source"] in WAKERS:
                 item["last_wake_at"] = item["created_at"]
                 item["wake_count"] = 1
+            go = gate_wake(items, item)
             items.append(item)
             store.save(items)
             maybe_sweep(items, mstore.load())
-        if item["source"] in WAKERS and WAKERS[item["source"]][0]():
+        if go and item["source"] in WAKERS and WAKERS[item["source"]][0]():
             run_background(wake, dict(item))
         return {"ok": True, "item": item}
 
@@ -2025,6 +2121,7 @@ def create_app() -> FastAPI:
         for src in wanted:  # [상시 점검] 확인 주기형 비서가 마지막으로 확인한 시각
             watch_state["polls"][src] = now_iso()
         wake_all(tick())
+        release_held()
         with store.lock:
             all_items = store.load()
             items = [i for i in all_items if i["status"] == "pending" and i["source"] in wanted]
@@ -2114,6 +2211,7 @@ def create_app() -> FastAPI:
             peer_back = (
                 item.get("channel") == "peer" and not item.get("in_reply_to")
                 and PEERS.get(item["source"]) == item.get("by")
+                and text not in PEER_CLOSE_WORDS  # "받음" 은 닫기만 하고 상대를 깨우지 않는다
             )
             if peer_back and ledger_mod.looks_sensitive(body.reply):
                 raise HTTPException(422, "account-like or long numbers are not allowed on the peer link")
@@ -2121,12 +2219,14 @@ def create_app() -> FastAPI:
             item["reply"] = body.reply
             item["replied_at"] = now_iso()
             peer_note: Optional[dict[str, Any]] = None
+            peer_go = False
             if peer_back:
                 peer_note = new_item(f"{peer_tag(item['source'], answer=True)}\n{body.reply}", item["by"])
                 peer_note.update(by=item["source"], channel="peer", in_reply_to=item["id"])
                 if peer_note["source"] in WAKERS:
                     peer_note["last_wake_at"] = peer_note["created_at"]
                     peer_note["wake_count"] = 1
+                peer_go = gate_wake(items, peer_note)
                 items.append(peer_note)
             nxt = None
             turns_left = item.get("turns_left") or 0
@@ -2151,7 +2251,7 @@ def create_app() -> FastAPI:
                         nxt["attachments"] = item["attachments"]
                     items.append(nxt)
             store.save(items)
-        if peer_note is not None and peer_note["source"] in WAKERS and WAKERS[peer_note["source"]][0]():
+        if peer_note is not None and peer_go and peer_note["source"] in WAKERS and WAKERS[peer_note["source"]][0]():
             run_background(wake, dict(peer_note))
         return {"ok": True, "duplicate": False, "item": item, "next": nxt}
 
@@ -2263,6 +2363,9 @@ def create_app() -> FastAPI:
             if elapsed < REWAKE_MIN_SECONDS:
                 retry = int(REWAKE_MIN_SECONDS - elapsed) + 1
                 raise HTTPException(429, "woken recently", headers={"Retry-After": str(retry)})
+            if not gate_wake(items, item):
+                store.save(items)
+                raise HTTPException(429, "quiet hours or daily wake limit for this source; it will be sent later")
             item["last_wake_at"] = now_iso()
             item["wake_count"] = int(item.get("wake_count") or 1) + 1
             store.save(items)
@@ -2552,11 +2655,12 @@ def create_app() -> FastAPI:
             if item["source"] in WAKERS:
                 item["last_wake_at"] = item["created_at"]
                 item["wake_count"] = 1
+            go = gate_wake(items, item)
             items.append(item)
             store.save(items)
         if task is not None:
             link_task(task, "chief", item_id=item["id"], owner=body.to)
-        if item["source"] in WAKERS and WAKERS[item["source"]][0]():
+        if go and item["source"] in WAKERS and WAKERS[item["source"]][0]():
             run_background(wake, dict(item))
         return {"ok": True, "item": item}
 
@@ -2576,6 +2680,7 @@ def create_app() -> FastAPI:
     def chief_inbox(_: Principal = Depends(require_chief)) -> dict[str, Any]:
         """비서실장이 아직 안 읽은 것: 끝난 '비서실장이 연 회의'(결론 카드)와 답이 온 배정 항목."""
         wake_all(tick())
+        release_held()
         with store.lock:
             meetings = mstore.load()
             items = store.load()
@@ -2781,6 +2886,7 @@ def create_app() -> FastAPI:
 
     @app.post("/api/muse-chat/watch/check")
     def watch_check(body: Optional[WatchCheckBody] = None, principal: Principal = Depends(require_watch)) -> dict[str, Any]:
+        release_held()  # 상시 점검 PC 가 주기적으로 부르므로, 쌓아 둔 글을 보낼 때가 됐는지 여기서도 본다
         host = principal.name.split(":", 1)[1]
         body = body or WatchCheckBody()
         with watch_state["lock"]:

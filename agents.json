@@ -83,7 +83,12 @@
     "chat": true,
     "meeting": false,
     "peer": "link",
-    "peer_label": "재호"
+    "peer_label": "재호",
+    "quiet_kst": [
+      "21:30",
+      "05:30"
+    ],
+    "wake_per_day": 10
   },
   {
     "id": "link",

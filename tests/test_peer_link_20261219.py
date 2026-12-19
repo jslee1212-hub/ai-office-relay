@@ -26,6 +26,10 @@ def env(tmp_path, monkeypatch):
                  "PEER_JAEHO_PER_HOUR", "PEER_JAEHO_PER_DAY", "PEER_LINK_PER_HOUR", "PEER_LINK_PER_DAY"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(relay, "run_background", lambda fn, *a: fn(*a))
+    # 시험은 낮 10시(KST)로 고정한다(재호 받은함의 조용한 시간·하루 호출 수가 실제 시각에 따라 달라지지 않게).
+    from datetime import datetime as _dt, timedelta as _td, timezone as _tz
+    monkeypatch.setattr(relay, "now_kst", lambda: _dt(2026, 12, 19, 10, 0, tzinfo=_tz(_td(hours=9))))
+    monkeypatch.delenv("WAKE_JAEHO_PER_DAY", raising=False)
     return tmp_path
 
 
@@ -227,3 +231,91 @@ def test_gist_restore_reads_raw_url_when_content_is_truncated(env, monkeypatch):
     c2 = TestClient(relay.create_app())
     assert c2.get("/api/muse-chat/pending?source=web", headers=H["web"]).status_code == 503
     assert raw_bad not in seen
+
+
+# ------------------------------------------------------------------ [재호 요청 12/19] 조용한 시간·하루 호출 수·닫기
+from datetime import datetime, timedelta, timezone
+
+KST = timezone(timedelta(hours=9))
+
+
+def at(monkeypatch, hour, minute=0, day=19):
+    monkeypatch.setattr(relay, "now_kst", lambda: datetime(2026, 12, day, hour, minute, tzinfo=KST))
+
+
+def test_registry_guard_for_jaeho():
+    assert relay.AGENT_BY_ID["jaeho"]["quiet_kst"] == ["21:30", "05:30"] and relay.wake_day_limit("jaeho") == 10
+    assert relay.wake_guarded("jaeho") and not relay.wake_guarded("link") and not relay.wake_guarded("claude")
+
+
+def test_quiet_hours_hold_then_release_after_0530(client, fired, monkeypatch):
+    at(monkeypatch, 21, 29)
+    first = send(client, "claude", "jaeho", "저녁 글").json()["item"]
+    assert fired == [("jaeho", first["id"])] and not first.get("held")
+    at(monkeypatch, 21, 30)
+    night = send(client, "claude", "jaeho", "밤 글").json()["item"]
+    assert night["held"] is True and len(fired) == 1  # 깨우지 않고 쌓아 둔다
+    at(monkeypatch, 5, 29, day=20)
+    client.get("/api/muse-chat/pending?source=web", headers=H["web"])  # 다른 비서의 확인 요청이 와도 아직 안 보낸다
+    assert len(fired) == 1
+    # 재호 쪽 질문에 밤사이 올라온 답도 쌓아 둔다
+    q = send(client, "jaeho", "link", "질문").json()["item"]
+    client.post("/api/muse-chat/reply", json={"id": q["id"], "reply": "답"}, headers=H["claude"])
+    assert [f[0] for f in fired] == ["jaeho", "link"]
+    at(monkeypatch, 5, 30, day=20)
+    client.get("/api/muse-chat/pending?source=web", headers=H["web"])
+    assert [f[0] for f in fired] == ["jaeho", "link", "jaeho", "jaeho"] and fired[2] == ("jaeho", night["id"])
+    items = pend(client, "jaeho", "jaeho")
+    assert all(not i.get("held") for i in items)
+    client.get("/api/muse-chat/pending?source=web", headers=H["web"])
+    assert len(fired) == 4  # 한 번만 보낸다
+
+
+def test_daily_wake_limit_blocks_and_carries_over(client, fired, monkeypatch, owner):
+    monkeypatch.setenv("WAKE_JAEHO_PER_DAY", "2")
+    at(monkeypatch, 10)
+    assert send(client, "claude", "jaeho", "1").status_code == 200
+    assert send(client, "claude", "jaeho", "2").status_code == 200
+    assert send(client, "claude", "jaeho", "3").status_code == 429  # 제이슨 쪽이 먼저 보내는 글은 막는다
+    assert len(fired) == 2
+    # 재호 쪽 질문의 답은 막지 않고 다음 날로 넘긴다
+    q = send(client, "jaeho", "link", "질문").json()["item"]
+    client.post("/api/muse-chat/reply", json={"id": q["id"], "reply": "답"}, headers=H["claude"])
+    held = [i for i in pend(client, "jaeho", "jaeho") if i.get("held")]
+    assert len(held) == 1 and [f[0] for f in fired] == ["jaeho", "jaeho", "link"]
+    # 화면에서 누르는 '다시 깨우기'도 같은 제한을 따른다
+    assert client.post("/api/muse-chat/rewake", json={"id": held[0]["id"]}, headers=owner).status_code == 429
+    at(monkeypatch, 6, day=20)
+    client.get("/api/muse-chat/pending?source=web", headers=H["web"])
+    assert fired[-1] == ("jaeho", held[0]["id"]) and len(fired) == 4
+
+
+def test_close_word_does_not_wake_the_other_side(client, fired, monkeypatch):
+    at(monkeypatch, 10)
+    q = send(client, "claude", "jaeho", "토요일 가능?").json()["item"]
+    # 재호 쪽 첫 답 → 제이슨 쪽에 알림 한 번. 제이슨 쪽이 "받음"으로 닫아도 재호 쪽은 다시 깨우지 않는다.
+    client.post("/api/muse-chat/reply", json={"id": q["id"], "reply": "재호에게 확인 후 답하겠습니다"}, headers=H["jaeho"])
+    note = pend(client, "claude", "link")[0]
+    client.post("/api/muse-chat/reply", json={"id": note["id"], "reply": "받음"}, headers=H["claude"])
+    assert [f[0] for f in fired] == ["jaeho", "link"]
+    # 진짜 답은 새 글로(in_reply_to 로 원래 질문을 가리킴). 제이슨 쪽이 "받음"으로 닫으면 끝.
+    real = client.post("/api/muse-chat/send", json={"source": "link", "message": "토요일 저녁 가능", "in_reply_to": q["id"]},
+                       headers=H["jaeho"])
+    assert real.status_code == 200, real.text
+    item = real.json()["item"]
+    assert item["in_reply_to"] == q["id"] and item["message"].startswith("[형제 통로 · 재호 쪽 AI의 답 · 사람 승인 아님]\n")
+    client.post("/api/muse-chat/reply", json={"id": item["id"], "reply": "받음"}, headers=H["claude"])
+    assert [f[0] for f in fired] == ["jaeho", "link", "link"] and pend(client, "jaeho", "jaeho") == []
+    # in_reply_to 없이 온 새 글을 "받음"으로 닫아도 재호 쪽을 깨우지 않는다
+    other = send(client, "jaeho", "link", "참고로 알려 드림").json()["item"]
+    client.post("/api/muse-chat/reply", json={"id": other["id"], "reply": "받음"}, headers=H["claude"])
+    assert pend(client, "jaeho", "jaeho") == [] and [f[0] for f in fired][-1] == "link" and len(fired) == 4
+
+
+def test_in_reply_to_must_be_something_i_received(client, fired, monkeypatch):
+    at(monkeypatch, 10)
+    mine = send(client, "jaeho", "link", "내가 보낸 글").json()["item"]
+    bad = client.post("/api/muse-chat/send", json={"source": "link", "message": "x", "in_reply_to": mine["id"]}, headers=H["jaeho"])
+    assert bad.status_code == 422
+    gone = client.post("/api/muse-chat/send", json={"source": "link", "message": "x", "in_reply_to": "0" * 32}, headers=H["jaeho"])
+    assert gone.status_code == 422
