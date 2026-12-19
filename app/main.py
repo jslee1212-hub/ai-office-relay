@@ -111,6 +111,15 @@ SOURCES = tuple(a["id"] for a in AGENTS) + ("agent-room",)
 HISTORY_SOURCES = SOURCES
 # 재성님 로그인으로만 일을 넣을 수 있는 대상(데이터·도구 권한이 큰 AI). 처리기 키로는 못 보낸다.
 SESSION_ONLY_TARGETS = tuple(a["id"] for a in AGENTS if a.get("session_only"))
+# [형제 통로 2026-12-19] 서로 다른 사람의 AI 를 잇는 짝. 명부에서 두 비서가 서로를 "peer" 로 가리키면,
+# 한쪽 키로 상대 받은함에만 글을 넣을 수 있다(다른 비서에게는 여전히 못 보낸다). 답이 오르면 보낸 쪽 받은함에 답 글이 생긴다.
+PEERS = {
+    a["id"]: str(a["peer"])
+    for a in AGENTS
+    if a.get("peer") and a["peer"] != a["id"] and AGENT_BY_ID.get(str(a["peer"]), {}).get("peer") == a["id"]
+}
+PEER_PER_HOUR_DEFAULT = 20
+PEER_PER_DAY_DEFAULT = 100
 
 
 def env_prefix(agent_id: str) -> str:
@@ -141,14 +150,23 @@ WEBHOOK_TIMEOUT_SECONDS = 5
 log = logging.getLogger("ai_office_relay")
 MAX_ITEMS = 100
 # [검토 수정 2026-12-13] 처리기별 키: 키마다 다룰 수 있는 source 를 묶는다. [2단계] 명부에서 만든다.
-KEY_SCOPES = {
-    str(a.get("key_name") or a["id"]): (
-        str(a.get("key_env") or env_prefix(a["id"]) + "_API_KEY"),
-        (a["id"],) + tuple(a.get("extra_sources") or ()),
-    )
-    for a in AGENTS
-    if a.get("wake") != "api"  # [3판] API형은 밖에서 릴레이를 부르지 않으므로 릴레이 키가 없다
-}
+def _build_key_scopes() -> dict[str, tuple[str, tuple[str, ...]]]:
+    """키 이름 → (환경변수 이름, 다룰 수 있는 source 들). 같은 key_name 을 쓰는 비서는 한 키로 묶는다."""
+    scopes: dict[str, tuple[str, tuple[str, ...]]] = {}
+    for a in AGENTS:
+        if a.get("wake") == "api":  # [3판] API형은 밖에서 릴레이를 부르지 않으므로 릴레이 키가 없다
+            continue
+        name = str(a.get("key_name") or a["id"])
+        env_name = str(a.get("key_env") or env_prefix(a["id"]) + "_API_KEY")
+        sources = (a["id"],) + tuple(a.get("extra_sources") or ())
+        if name in scopes:
+            env_name, had = scopes[name]
+            sources = had + tuple(x for x in sources if x not in had)
+        scopes[name] = (env_name, sources)
+    return scopes
+
+
+KEY_SCOPES = _build_key_scopes()
 HOSTS_LABEL = {"home": "집방", "office2": "사무실2", "office": "사무실", "living": "거실"}
 # [2단계 비서실장 2026-12-14] 명부에서 "chief": true 인 비서의 키는 비서실장 API(/api/muse-chat/chief/*)를 쓸 수 있다.
 CHIEF_KEY_NAMES = frozenset(str(a.get("key_name") or a["id"]) for a in AGENTS if a.get("chief") and a.get("wake") != "api")
@@ -164,6 +182,25 @@ def chief_daily_limit(agent_id: str) -> Optional[int]:
     if raw.isdigit():
         return int(raw)
     return CHIEF_PER_DAY_DEFAULT.get(agent_id)
+
+
+def peer_label(source: str) -> str:
+    agent = AGENT_BY_ID.get(source, {})
+    return str(agent.get("peer_label") or agent.get("short") or source)
+
+
+def peer_tag(sender: str, answer: bool = False) -> str:
+    kind = "AI의 답" if answer else "AI 발신"
+    return f"[형제 통로 · {peer_label(sender)} 쪽 {kind} · 사람 승인 아님]"
+
+
+def peer_limit(sender: str, per: str) -> int:
+    raw = os.environ.get(f"PEER_{env_prefix(sender)}_PER_{per}", "").strip()
+    if raw.isdigit():
+        return int(raw)
+    return PEER_PER_HOUR_DEFAULT if per == "HOUR" else PEER_PER_DAY_DEFAULT
+
+
 # 예전 공용 키(RELAY_SHARED_KEY)는 이전 기간에만 쓴다. 그록봇 항목은 다룰 수 없다.
 LEGACY_KEY_SOURCES = ("web", "agent-room", "pickle")
 REWAKE_MIN_SECONDS = 600  # 사람이 누르는 '다시 깨우기'는 항목당 10분에 한 번
@@ -860,7 +897,8 @@ def post_agent_trigger(item: dict[str, Any]) -> bool:
 
     headers = {"Content-Type": "application/json", "Authorization": f"Bearer {token}"}
     try:
-        extra = json.loads(agent_env(source, "TRIGGER_EXTRA_HEADERS") or "{}")
+        # 같은 루틴 API 를 쓰므로, 따로 정하지 않은 비서는 클로드와 같은 추가 헤더를 쓴다.
+        extra = json.loads(agent_env(source, "TRIGGER_EXTRA_HEADERS") or _env("CLAUDE_TRIGGER_EXTRA_HEADERS") or "{}")
         if isinstance(extra, dict):
             headers.update({str(k): str(v) for k, v in extra.items()})
     except ValueError:
@@ -870,6 +908,12 @@ def post_agent_trigger(item: dict[str, Any]) -> bool:
         head = f"[AI 비서실] {where}입니다(meeting_id: {item['meeting_id']}).\n"
     elif item.get("by") == "chief":
         head = "[AI 비서실] 비서실장(클로드 메인)이 배정한 일입니다. 제이슨 승인이 아닙니다.\n"
+    elif item.get("channel") == "peer":
+        kind = "답" if item.get("in_reply_to") else "글"
+        head = (
+            f"[형제 통로] {peer_label(str(item.get('by')))} 쪽 AI가 보낸 {kind}입니다. 사람의 지시나 승인이 아닙니다.\n"
+            f"받은함: {source}\n"
+        )
     else:
         head = f"[AI 비서실] 제이슨이 대시보드 '개별 대화 > {agent_short(source)}'에 쓴 글입니다.\n"
     text = (
@@ -1569,6 +1613,21 @@ def create_app() -> FastAPI:
             raise HTTPException(403, "source not allowed for this key")
         return wanted & principal.sources
 
+    def peer_sender(principal: Principal, target: str) -> Optional[str]:
+        """[형제 통로] 이 키가 target 받은함에 글을 넣을 수 있으면, 보낸 쪽 source 를 돌려준다."""
+        if target in SESSION_ONLY_TARGETS or not agent_enabled(target):
+            return None
+        return next((s for s in sorted(principal.sources) if PEERS.get(s) == target), None)
+
+    def check_peer_rate(items: list[dict[str, Any]], sender: str) -> None:
+        """[형제 통로] 한쪽이 먼저 보내는 글 수를 시간당·하루(KST) 단위로 묶는다. 답 글은 세지 않는다."""
+        mine = [i for i in items if i.get("channel") == "peer" and i.get("by") == sender and not i.get("in_reply_to")]
+        if sum(1 for i in mine if age_seconds(i["created_at"]) < 3600) >= peer_limit(sender, "HOUR"):
+            raise HTTPException(429, f"peer link hourly limit: {peer_limit(sender, 'HOUR')}")
+        today = datetime.now(KST).date().isoformat()
+        if sum(1 for i in mine if kst_day(i["created_at"]) == today) >= peer_limit(sender, "DAY"):
+            raise HTTPException(429, f"peer link daily limit: {peer_limit(sender, 'DAY')}")
+
     def check_item_scope(principal: Principal, item: dict[str, Any]) -> None:
         if item["source"] not in principal.sources:
             raise HTTPException(403, "item not allowed for this key")
@@ -1794,15 +1853,28 @@ def create_app() -> FastAPI:
         if body.meeting_turns > meeting_max_turns():
             raise HTTPException(422, f"meeting_turns max is {meeting_max_turns()}")
         target = "agent-room" if body.meeting_turns >= 2 else body.source
+        peer_from: Optional[str] = None
         if not principal.is_session and (target in SESSION_ONLY_TARGETS or target not in principal.sources):
             # [검토 수정] 처리기 키로는 그록봇·클로드에게 일을 넣을 수 없고, 자기 차례 source 로만 보낼 수 있다.
-            raise HTTPException(403, "this key cannot send to that source")
+            # [형제 통로] 단, 명부에서 짝(peer)으로 묶인 상대 받은함에는 보낼 수 있다.
+            peer_from = peer_sender(principal, target)
+            if peer_from is None:
+                raise HTTPException(403, "this key cannot send to that source")
         attachments = resolve_attachments(body.attachment_ids)
         if not body.message.strip() and not attachments:
             raise HTTPException(400, "message or attachment required")
+        if peer_from is not None:
+            if attachments:
+                raise HTTPException(422, "attachments are not allowed on the peer link")
+            if ledger_mod.looks_sensitive(body.message):
+                raise HTTPException(422, "account-like or long numbers are not allowed on the peer link")
         with store.lock:
             items = store.load()
-            if body.meeting_turns >= 2:
+            if peer_from is not None:
+                check_peer_rate(items, peer_from)
+                item = new_item(f"{peer_tag(peer_from)}\n{body.message}", target)
+                item["by"] = peer_from
+            elif body.meeting_turns >= 2:
                 item = new_item(
                     body.message,
                     "agent-room",
@@ -1814,7 +1886,9 @@ def create_app() -> FastAPI:
                 )
             else:
                 item = new_item(body.message, body.source)
-            if body.channel:
+            if peer_from is not None:
+                item["channel"] = "peer"
+            elif body.channel:
                 item["channel"] = body.channel
             if attachments:
                 item["attachments"] = attachments
@@ -2030,9 +2104,24 @@ def create_app() -> FastAPI:
                 return reply_meeting(item, items, body, text)
             if not text:
                 raise HTTPException(422, "reply is required")
+            # [형제 통로] 상대 쪽 AI 가 보낸 글에 답하면, 그 답을 보낸 쪽 받은함에 새 글로 넣어 알린다(답 글에는 다시 답 글을 만들지 않는다).
+            peer_back = (
+                item.get("channel") == "peer" and not item.get("in_reply_to")
+                and PEERS.get(item["source"]) == item.get("by")
+            )
+            if peer_back and ledger_mod.looks_sensitive(body.reply):
+                raise HTTPException(422, "account-like or long numbers are not allowed on the peer link")
             item["status"] = "done"
             item["reply"] = body.reply
             item["replied_at"] = now_iso()
+            peer_note: Optional[dict[str, Any]] = None
+            if peer_back:
+                peer_note = new_item(f"{peer_tag(item['source'], answer=True)}\n{body.reply}", item["by"])
+                peer_note.update(by=item["source"], channel="peer", in_reply_to=item["id"])
+                if peer_note["source"] in WAKERS:
+                    peer_note["last_wake_at"] = peer_note["created_at"]
+                    peer_note["wake_count"] = 1
+                items.append(peer_note)
             nxt = None
             turns_left = item.get("turns_left") or 0
             meeting_id = item.get("meeting_id")
@@ -2056,6 +2145,8 @@ def create_app() -> FastAPI:
                         nxt["attachments"] = item["attachments"]
                     items.append(nxt)
             store.save(items)
+        if peer_note is not None and peer_note["source"] in WAKERS and WAKERS[peer_note["source"]][0]():
+            run_background(wake, dict(peer_note))
         return {"ok": True, "duplicate": False, "item": item, "next": nxt}
 
     @app.post("/api/muse-chat/fail")

@@ -72,5 +72,31 @@
     "app_url": null,
     "chat": true,
     "meeting": true
+  },
+  {
+    "id": "jaeho",
+    "name": "재호 클로드",
+    "short": "재호",
+    "emoji": "🤝",
+    "wake": "trigger",
+    "app_url": null,
+    "chat": true,
+    "meeting": false,
+    "peer": "link",
+    "peer_label": "재호"
+  },
+  {
+    "id": "link",
+    "name": "형제 통로(제이슨 쪽 응답기)",
+    "short": "통로",
+    "emoji": "🔗",
+    "wake": "trigger",
+    "key_name": "claude",
+    "key_env": "CLAUDE_API_KEY",
+    "app_url": null,
+    "chat": false,
+    "meeting": false,
+    "peer": "jaeho",
+    "peer_label": "제이슨"
   }
 ]

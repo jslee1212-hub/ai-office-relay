@@ -31,6 +31,16 @@ services:
         sync: false
       - key: CLAUDE_TRIGGER_EXTRA_HEADERS
         sync: false
+      - key: JAEHO_API_KEY   # [형제 통로 2026-12-19] 재호 클로드 전용 키
+        sync: false
+      - key: JAEHO_TRIGGER_URL
+        sync: false
+      - key: JAEHO_TRIGGER_TOKEN
+        sync: false
+      - key: LINK_TRIGGER_URL   # 제이슨 쪽 형제 통로 응답기 루틴
+        sync: false
+      - key: LINK_TRIGGER_TOKEN
+        sync: false
       - key: TRUST_PROXY_HEADERS   # Render 프록시 뒤에서 실제 접속 IP 로 요청 수를 센다
         value: "1"
       - key: RETENTION_DAYS
